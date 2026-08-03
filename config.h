@@ -9,8 +9,8 @@
 //==================================================
 // Firebase
 //==================================================
-#define API_KEY "AIzaSyDJs_xPeqvTBssp5aRPnkddVEQvCnh8lxc"
-#define DATABASE_URL "https://pura-air-default-rtdb.firebaseio.com/"
+#define API_KEY "add secret here"
+#define DATABASE_URL "add url here"
 //==================================================
 // Sensor Pins
 //==================================================
