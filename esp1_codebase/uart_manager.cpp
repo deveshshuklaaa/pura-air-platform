@@ -1,6 +1,7 @@
 #include "uart_manager.h"
 #include "config.h"
 #include "cloud_client.h"
+#include "control.h"
 
 HardwareSerial esp2Serial(2);
 
@@ -19,8 +20,6 @@ static String modeToString(DeviceMode mode)
 {
     switch (mode)
     {
-    case MODE_IDEAL:
-        return "IDEAL";
     case MODE_ECO:
         return "ECO";
     case MODE_POWER:
@@ -49,10 +48,25 @@ void sendSensorPacket(
     packet += "}";
     esp2Serial.println(packet);
 }
+
 void sendModePacket(DeviceMode mode)
 {
     esp2Serial.print("MODE:");
     esp2Serial.println(modeToString(mode));
+}
+
+void sendRelayCommand(bool fan, bool mist)
+{
+    esp2Serial.print("FAN:");
+    esp2Serial.println(fan ? 1 : 0);
+
+    esp2Serial.print("MIST:");
+    esp2Serial.println(mist ? 1 : 0);
+
+    Serial.print("-> ESP2 FAN:");
+    Serial.print(fan ? 1 : 0);
+    Serial.print(" MIST:");
+    Serial.println(mist ? 1 : 0);
 }
 
 void handleUARTReceive()
@@ -72,11 +86,10 @@ void handleUARTReceive()
 
             if (rxBuffer.startsWith("MODE:"))
             {
+                // Mode changed on the ESP2 screen
                 String mode = rxBuffer.substring(5);
 
-                if (mode == "IDEAL")
-                    deviceState.mode = MODE_IDEAL;
-                else if (mode == "ECO")
+                if (mode == "ECO")
                     deviceState.mode = MODE_ECO;
                 else if (mode == "POWER")
                     deviceState.mode = MODE_POWER;
@@ -85,10 +98,21 @@ void handleUARTReceive()
                 else
                 {
                     rxBuffer = "";
-                    return;
+                    continue;   // unknown mode: skip this line, keep reading
                 }
 
                 updateModeInFirebase(deviceState.mode);
+                applyModeOutputs();
+            }
+            // FAN / MIST from ESP2 are reports of a manual toggle on its
+            // screen. Only record them; don't send anything back.
+            else if (rxBuffer.startsWith("FAN:"))
+            {
+                deviceState.fanOn = rxBuffer.substring(4).toInt() == 1;
+            }
+            else if (rxBuffer.startsWith("MIST:"))
+            {
+                deviceState.mistOn = rxBuffer.substring(5).toInt() == 1;
             }
 
             rxBuffer = "";

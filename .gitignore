@@ -1,0 +1,11 @@
+# Only the two firmware folders are tracked; docs and other files are ignored
+/*
+!/.gitignore
+!/esp1_codebase/
+!/AirMonitor/
+
+# Firebase key + URL stay local (copy secrets.example.h to secrets.h)
+esp1_codebase/secrets.h
+
+# Arduino build output
+build/

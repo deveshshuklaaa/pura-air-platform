@@ -9,6 +9,7 @@
 #include "structs.h"
 #include "aqi.h"
 #include "uart_manager.h"
+#include "control.h"
 
 FirebaseData fbdo;
 FirebaseData stream;
@@ -84,6 +85,7 @@ bool pushSensorData()
     json.set("pm25", sensorData.pm25);
     json.set("pm10", sensorData.pm10);
     json.set("mq135_raw", sensorData.mq135_raw);
+    json.set("pm25_raw", sensorData.pm25_raw);   // before correction/smoothing
     static int counter = 0;
     counter++;
 
@@ -109,6 +111,7 @@ bool uploadState()
 
     FirebaseJson json;
     json.set("aqi", sensorData.aqi);
+    json.set("aqi_scale", "NAQI");   // Indian National AQI (CPCB)
     json.set("co2", sensorData.co2);
     json.set("temperature", sensorData.temperature);
     json.set("humidity", sensorData.humidity);
@@ -123,14 +126,10 @@ bool uploadState()
             sensorData.pm10
         )
     );
-    json.set("fan", false);
-    json.set("mist", false);
+    json.set("fan", deviceState.fanOn);
+    json.set("mist", deviceState.mistOn);
     switch (deviceState.mode)
     {
-    case MODE_IDEAL:
-        json.set("mode", "IDEAL");
-        break;
-
     case MODE_ECO:
         json.set("mode", "ECO");
         break;
@@ -176,10 +175,6 @@ bool updateModeInFirebase(DeviceMode mode)
 
     switch (mode)
     {
-    case MODE_IDEAL:
-        json.set("mode", "IDEAL");
-        break;
-
     case MODE_ECO:
         json.set("mode", "ECO");
         break;
@@ -234,9 +229,7 @@ void firebaseLoop()
 
     String mode = stream.stringData();
 
-    if (mode == "IDEAL")
-        deviceState.mode = MODE_IDEAL;
-    else if (mode == "ECO")
+    if (mode == "ECO")
         deviceState.mode = MODE_ECO;
     else if (mode == "POWER")
         deviceState.mode = MODE_POWER;
@@ -246,4 +239,54 @@ void firebaseLoop()
         return;
 
     sendModePacket(deviceState.mode);
+    applyModeOutputs();
+}
+
+// ==================================================
+// Forecast  (/devices/<id>/forecast)  -  used in SMART mode
+// ==================================================
+//
+// The AI model writes the forecast node. In SMART mode ESP1 reads
+// its "fan" and "mist" fields (true/false) and passes them to ESP2:
+//   "forecast": {
+//     "aqi_10min": 60,
+//     "aqi_30min": 59,
+//     "calculated_at": 1771442810877,
+//     "fan": true,
+//     "mist": false
+//   }
+// ESP1 only reads this node, it never writes to it.
+
+bool readForecastOutputs()
+{
+    if (!Firebase.ready())
+        return false;
+
+    if (!Firebase.getJSON(fbdo, devicePath + "/forecast"))
+    {
+        Serial.print("Forecast read failed: ");
+        Serial.println(fbdo.errorReason());
+        return false;
+    }
+
+    if (fbdo.dataType() != "json")
+    {
+        Serial.println("Forecast node missing");
+        return false;
+    }
+
+    FirebaseJson &json = fbdo.jsonObject();
+    FirebaseJsonData fan, mist;
+
+    json.get(fan, "fan");
+    json.get(mist, "mist");
+
+    if (!fan.success || !mist.success)
+    {
+        Serial.println("Forecast has no fan/mist fields yet");
+        return false;
+    }
+
+    updateForecastOutputs(fan.boolValue, mist.boolValue);
+    return true;
 }

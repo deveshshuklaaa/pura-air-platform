@@ -10,5 +10,7 @@ bool uploadState();
 bool uploadStatus();
 bool updateModeInFirebase(DeviceMode mode);
 void uploadHeartbeat();
+// SMART mode: read forecast/fan and forecast/mist and pass them on
+bool readForecastOutputs();
 // Firebase Stream Handler
 void firebaseLoop();

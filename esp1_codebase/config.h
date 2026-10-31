@@ -9,8 +9,9 @@
 //==================================================
 // Firebase
 //==================================================
-#define API_KEY "add secret here"
-#define DATABASE_URL "add url here"
+// API_KEY and DATABASE_URL live in secrets.h (git-ignored).
+// New checkout: copy secrets.example.h to secrets.h and fill it in.
+#include "secrets.h"
 //==================================================
 // Sensor Pins
 //==================================================
@@ -32,3 +33,9 @@
 #define FIREBASE_UPLOAD_INTERVAL    5000UL
 #define UART_SEND_INTERVAL          5000UL
 #define HEARTBEAT_INTERVAL          30000UL
+//==================================================
+// Reading processing (see processing.cpp)
+//==================================================
+// Readings are averaged over about this many seconds.
+// Bigger = steadier but slower to react.
+#define SMOOTHING_SECONDS           120.0f

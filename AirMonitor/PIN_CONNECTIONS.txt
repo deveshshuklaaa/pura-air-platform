@@ -1,0 +1,217 @@
+=====================================================================
+  PURA AIR - ESP32 PIN CONNECTIONS
+  Taken from the firmware source in this folder:
+    ESP1 -> esp1_codebase/   (sensors + WiFi + Firebase)
+    ESP2 -> AirMonitor/      (TFT display + buttons + relays)
+=====================================================================
+
+
+---------------------------------------------------------------------
+ ESP1  (Sensor / Cloud board)   -  esp1_codebase/config.h
+---------------------------------------------------------------------
+
+ SCD40  (CO2 / Temp / Humidity, I2C)          sensors.cpp: Wire.begin()
+   ESP1 GPIO21 (SDA)  <---->  SCD40 SDA
+   ESP1 GPIO22 (SCL)  <---->  SCD40 SCL
+   3.3V               ----->  SCD40 VDD
+   GND                ----->  SCD40 GND
+
+ PMS7003  (PM1 / PM2.5 / PM10, UART1 @ 9600)  sensors.cpp: pmsSerial(1)
+   ESP1 GPIO25 (RX)   <-----  PMS7003 TX
+   ESP1 GPIO26 (TX)   ----->  PMS7003 RX
+   5V                 ----->  PMS7003 VCC  (PMS fan needs 5V; logic is 3.3V)
+   GND                ----->  PMS7003 GND
+
+ MQ135  (Gas sensor, analog)                  sensors.cpp: analogRead()
+   ESP1 GPIO34 (ADC1, input only) <-----  MQ135 AO
+   5V                 ----->  MQ135 VCC
+   GND                ----->  MQ135 GND
+   NOTE: MQ135 AO can reach ~5V when powered from 5V. Use a voltage
+         divider so GPIO34 never sees more than 3.3V.
+
+ UART2 link to ESP2  (115200 baud, 8N1)       uart_manager.cpp: esp2Serial(2)
+   ESP1 GPIO16 (RX2)  <-----  ESP2 GPIO17 (TX2)
+   ESP1 GPIO17 (TX2)  ----->  ESP2 GPIO16 (RX2)
+   ESP1 GND           <---->  ESP2 GND   (common ground is required)
+
+ USB / Debug
+   GPIO1 (TX0) / GPIO3 (RX0) - Serial monitor @ 115200, leave free.
+
+ ESP1 summary
+   GPIO16  UART2 RX  <- ESP2 TX
+   GPIO17  UART2 TX  -> ESP2 RX
+   GPIO21  I2C SDA   (SCD40)
+   GPIO22  I2C SCL   (SCD40)
+   GPIO25  UART1 RX  <- PMS7003 TX
+   GPIO26  UART1 TX  -> PMS7003 RX
+   GPIO34  ADC in    <- MQ135 AO
+
+
+---------------------------------------------------------------------
+ ESP2  (Display / Control board)   -  AirMonitor/
+---------------------------------------------------------------------
+
+ TFT display  ILI9341 240x320, SPI
+   (Pins are NOT in the project code. They come from the TFT_eSPI
+    library config on this PC:
+    Documents/Arduino/libraries/TFT_eSPI/User_Setups/Setup42_ILI9341_ESP32.h
+    selected in User_Setup_Select.h. If you build on another PC, set
+    the same file there.)
+   ESP2 GPIO23 (MOSI) ----->  TFT SDI / MOSI
+   ESP2 GPIO19 (MISO) <-----  TFT SDO / MISO  (optional, can leave open)
+   ESP2 GPIO18 (SCLK) ----->  TFT SCK
+   ESP2 GPIO15 (CS)   ----->  TFT CS
+   ESP2 GPIO2  (DC)   ----->  TFT DC / RS
+   ESP2 GPIO4  (RST)  ----->  TFT RESET
+   (GPIO5  = TOUCH_CS is defined in the setup file, but touch is not
+    used by the code.)
+   3.3V               ----->  TFT VCC and TFT LED (backlight; no
+                              backlight pin is defined in software)
+   GND                ----->  TFT GND
+
+ Buttons  (buttons.h)  - read with pinMode(INPUT), pressed = HIGH
+   ESP2 GPIO25  <-----  UP button     (move highlight up)
+   ESP2 GPIO26  <-----  DOWN button   (move highlight down)
+   ESP2 GPIO33  <-----  LEFT button   (previous screen / back)
+   ESP2 GPIO32  <-----  RIGHT button  (next screen)
+   ESP2 GPIO35  <-----  SELECT button (activate highlighted item)
+   Wiring: each button between 3.3V and the GPIO, with an external
+   10k pull-down resistor from the GPIO to GND (no internal pull is
+   enabled, and GPIO35 has no internal pull at all). A TTP223 touch
+   module output can connect straight to the GPIO.
+   If a button is wired to GND instead (pressed = LOW), change
+   BTN_PRESSED_LEVEL in buttons.h to LOW and use pull-ups.
+
+ Relays  (relays.h)  - active HIGH, both OFF at boot
+   ESP2 GPIO27  ----->  FAN relay IN
+   ESP2 GPIO14  ----->  MIST relay IN
+   Relay VCC -> 5V (or per module), Relay GND -> GND
+   NOTE: GPIO14 outputs a short PWM signal at boot, so the mist relay
+         may click briefly on power-up.
+
+ UART2 link to ESP1  (115200 baud, 8N1)       uart.cpp: ESP1(2)
+   ESP2 GPIO16 (RX2)  <-----  ESP1 GPIO17 (TX2)
+   ESP2 GPIO17 (TX2)  ----->  ESP1 GPIO16 (RX2)
+   ESP2 GND           <---->  ESP1 GND
+
+ USB / Debug
+   GPIO1 (TX0) / GPIO3 (RX0) - Serial monitor @ 115200, leave free.
+
+ ESP2 summary
+   GPIO2   TFT DC
+   GPIO4   TFT RST
+   GPIO5   TFT touch CS (defined, not used)
+   GPIO14  MIST relay
+   GPIO15  TFT CS
+   GPIO16  UART2 RX  <- ESP1 TX
+   GPIO17  UART2 TX  -> ESP1 RX
+   GPIO18  TFT SCLK
+   GPIO19  TFT MISO
+   GPIO23  TFT MOSI
+   GPIO25  Button UP
+   GPIO26  Button DOWN
+   GPIO27  FAN relay
+   GPIO32  Button RIGHT
+   GPIO33  Button LEFT
+   GPIO35  Button SELECT
+
+
+---------------------------------------------------------------------
+ ESP1 <-> ESP2 WIRING (cross-over)
+---------------------------------------------------------------------
+   ESP1 GPIO17 (TX)  ----->  ESP2 GPIO16 (RX)
+   ESP1 GPIO16 (RX)  <-----  ESP2 GPIO17 (TX)
+   ESP1 GND          <---->  ESP2 GND
+
+   WARNING: use the pins labelled TX2/RX2 (GPIO17/GPIO16), NOT the
+   TX/RX or TX0/RX0 pins next to the USB port (GPIO1/GPIO3). Those are
+   the USB/programming port. Wired there, ESP2 shows no readings and
+   uploads to ESP2 fail with "The serial TX path seems to be down".
+
+
+---------------------------------------------------------------------
+ NOTES FOUND WHILE READING THE CODE
+---------------------------------------------------------------------
+ 1. FIXED: ESP2 now reads ESP1's JSON sensor line and "MODE:" lines.
+ 2. FIXED: ESP2 now sends "MODE:<name>" when the mode is changed on
+    the device, and "FAN:0/1" / "MIST:0/1" when a relay is toggled.
+    ESP1 uploads the real fan/mist state to Firebase.
+ 3. FIXED: PMS7003 values were read one field too late (PM10 showed
+    a particle count of ~3000). Now PM1/PM2.5/PM10 are correct.
+ 4. ESP1 build needs Tools > Partition Scheme > "Minimal SPIFFS
+    (1.9MB APP with OTA)". With the default scheme it is too big.
+ 5. Still open: no pins exist in the code for the tank level or
+    battery sensors (ESP2 shows fixed values 100%).
+
+ UART messages between the boards (one per line, 115200 baud):
+   ESP1 -> ESP2  {"aqi":..,"co2":..,"temp":..,"hum":..,"pm1":..,
+                  "pm25":..,"pm10":..,"mq":..,"mode":".."}  every 5 s
+   ESP1 -> ESP2  MODE:<ECO|POWER|SMART>  (changed from the app)
+   ESP2 -> ESP1  MODE:<ECO|POWER|SMART>  (changed on the device)
+   ESP1 -> ESP2  FAN:<0|1>  and  MIST:<0|1>    (command: switch relays)
+   ESP2 -> ESP1  FAN:<0|1>  and  MIST:<0|1>    (report: manual toggle)
+
+ Fan / mist rules (decided by ESP1, switched by ESP2's relays):
+   ECO   -> fan ON,  mist OFF
+   POWER -> fan ON,  mist ON
+   SMART -> Firebase /devices/TEST-001/forecast/fan and /forecast/mist
+            (true/false, written by the AI model, read every 5 s)
+   A manual toggle on the MANUAL screen lasts until the next mode
+   change or forecast change.
+
+
+---------------------------------------------------------------------
+ ESP2 SCREEN NAVIGATION
+---------------------------------------------------------------------
+   LEFT / RIGHT : switch screen  HOME <-> MANUAL <-> STATS (wraps)
+   UP / DOWN    : move the yellow highlight on the current screen
+   SELECT       : activate the highlighted item
+
+   HOME    mode box  -> SELECT steps SMART > ECO > POWER,
+                        and sends it to ESP1 / Firebase
+           gear      -> SELECT opens STATS
+   MANUAL  back      -> HOME
+           FAN row   -> SELECT toggles fan relay (GPIO27)
+           MIST row  -> SELECT toggles mist relay (GPIO14)
+   STATS   back      -> HOME
+           Current / Predictive / Raw Readings -> opens that page
+   Detail pages: SELECT or LEFT goes back to STATS.
+
+
+---------------------------------------------------------------------
+ CROSS-CHECK WITH PROJECT DOCUMENTS
+   - Final Draft-Complete Specification ... .docx  (patent text)
+   - Final Drawings-Complete Specification ... .pdf (FIG. 1 - FIG. 5)
+---------------------------------------------------------------------
+ Neither document lists GPIO numbers. They describe blocks only, so
+ the pin numbers above come from the code alone.
+
+ What the documents say, and how it maps to the code:
+   275A First embedded controller  = ESP1 (esp1_codebase)
+        sensors, WiFi, Firebase sync, choosing the operating mode.
+   275B Second embedded controller = ESP2 (AirMonitor)
+        display (245), user input buttons, air-treatment outputs.
+   275A <-> 275B "serial communication interface" = UART2, GPIO16/17.
+
+   Sensor unit 265 (sensors 266-270) measures PM, gas, CO2, temperature
+   and humidity. In the code these 5 readings come from 3 modules:
+     PM (PM1/PM2.5/PM10) -> PMS7003  (ESP1 GPIO25/26)
+     Gas                 -> MQ135    (ESP1 GPIO34)
+     CO2, Temp, Humidity -> SCD40    (ESP1 GPIO21/22)
+
+   Actuation module 290 drives four units:
+     291 Ventilation fan          -> FAN relay, ESP2 GPIO27
+     292 HEPA filter              -> passive, in the fan's airflow (no pin)
+     293 Activated carbon filter  -> passive, in the fan's airflow (no pin)
+     294 Mist generation unit     -> MIST relay, ESP2 GPIO14
+
+   Display 245 + arrow buttons on the front (FIG. 2A shows UP, DOWN,
+   LEFT, RIGHT arrows) -> TFT + GPIO25/26/33/32 on ESP2.
+
+ Gaps between the documents and the current code:
+   - The spec says mist should pause while the PM sensor is measuring
+     (para on unit 294). The code doesn't do this yet.
+   - The spec mentions local memory (285) for history. The code
+     doesn't store any history on the device yet.
+   - FIG. 2A shows "100%" (tank/battery) on the display, but no
+     sensor pin exists for it in the code.

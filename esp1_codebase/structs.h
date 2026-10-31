@@ -3,7 +3,6 @@
 
 enum DeviceMode
 {
-    MODE_IDEAL,
     MODE_ECO,
     MODE_POWER,
     MODE_SMART
@@ -18,7 +17,8 @@ struct SensorData
     uint16_t pm25 = 0;
     uint16_t pm10 = 0;
     int mq135_raw = 0;
-    int aqi = 0;
+    int aqi = 0;              // Indian NAQI
+    uint16_t pm25_raw = 0;    // sensor value before correction/smoothing
 };
 
 struct DeviceState
@@ -26,6 +26,8 @@ struct DeviceState
     DeviceMode mode = MODE_SMART;
     bool wifiConnected = false;
     bool firebaseConnected = false;
+    bool fanOn = false;     // reported by ESP2 ("FAN:0/1")
+    bool mistOn = false;    // reported by ESP2 ("MIST:0/1")
     unsigned long lastSensorRead = 0;
     unsigned long lastFirebaseUpload = 0;
     unsigned long lastUARTSend = 0;
