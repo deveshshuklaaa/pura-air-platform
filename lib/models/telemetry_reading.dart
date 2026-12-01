@@ -1,5 +1,6 @@
 import 'device.dart';
 import 'device_snapshot.dart';
+import 'legacy_telemetry.dart';
 
 const indicatorVersion = 'pura-particulate-v1';
 
@@ -64,7 +65,21 @@ Device mapTelemetryDevice(
     Map<String, dynamic>? forecast,
     required DateTime now,
     bool loading = false,
-    String? error}) {
+    String? error,
+    Map<String, dynamic>? sensors,
+    LegacyFreshnessTracker? legacyTracker}) {
+  if (isLegacyTelemetry(state)) {
+    return _mapLegacyDevice(
+        deviceId: deviceId,
+        metadata: metadata,
+        state: state!,
+        sensors: sensors,
+        forecast: forecast,
+        tracker: legacyTracker,
+        now: now,
+        loading: loading,
+        error: error);
+  }
   final measured =
       telemetryTime(state?['timestamp'] ?? state?['device_timestamp']);
   final received =
@@ -113,4 +128,60 @@ Device mapTelemetryDevice(
           loading: loading,
           error: error,
           isTestData: state?['source'] == 'simulator'));
+}
+
+/// Legacy ESP1 mapping (Phase 3D-App). Device uptime fields are never turned
+/// into dates: measuredAt/receivedAt stay null, and liveness comes only from
+/// the repository's [LegacyFreshnessTracker] (client receipt of changes).
+/// Measurement fields keep their existing names, ranges and labels.
+Device _mapLegacyDevice(
+    {required String deviceId,
+    required Map<String, dynamic> metadata,
+    required Map<String, dynamic> state,
+    Map<String, dynamic>? sensors,
+    Map<String, dynamic>? forecast,
+    LegacyFreshnessTracker? tracker,
+    required DateTime now,
+    required bool loading,
+    String? error}) {
+  final freshness = tracker?.status(now) ?? LegacyFreshness.checking;
+  final changedAt =
+      freshness == LegacyFreshness.checking ? null : tracker?.lastChangeAt;
+  final trend = legacyForecast(forecast, now);
+  return Device(
+      deviceId: deviceId,
+      name:
+          metadata['name'] is String ? metadata['name'] as String : 'PURA AIR',
+      role: metadata['role'] == 'owner' ? 'owner' : 'shared',
+      online: error == null && freshness == LegacyFreshness.fresh,
+      lastSeen: changedAt ?? DateTime.fromMillisecondsSinceEpoch(0),
+      snapshot: DeviceSnapshot(
+          co2: measurement(state['co2'], max: 50000),
+          pm1: measurement(state['pm1'] ?? sensors?['pm1'], max: 5000),
+          pm25Avg: measurement(state['pm25'], max: 5000),
+          pm10: measurement(state['pm10'], max: 5000),
+          mq135Raw: mq135Counts(state['mq135_raw'] ?? sensors?['mq135_raw']),
+          aqi: null,
+          aqiCategory: 'Unavailable',
+          aqiTrend: null,
+          gasIndex: measurement(state['gas_index'], max: 1000),
+          // v2 control fields are inert for legacy (controls are unavailable):
+          // the raw mode label, no fan level (0 is outside v2's 1..5), no mist.
+          fanLevel: 0,
+          mist: false,
+          mode: legacyModeLabel(state['mode']),
+          legacyMode: legacyModeLabel(state['mode']),
+          legacyFan: legacySwitchState(state['fan']),
+          legacyMist: legacySwitchState(state['mist']),
+          humidity: measurement(state['humidity'], max: 100),
+          temperature: measurement(state['temperature'], min: -40, max: 85),
+          forecast10: trend?.aqi10,
+          forecast30: trend?.aqi30,
+          forecastAt: trend?.calculatedAt,
+          loading: loading,
+          error: error,
+          isLegacy: true,
+          legacyFreshness: freshness,
+          appReceivedAt: changedAt,
+          appReceivedAge: changedAt == null ? null : now.difference(changedAt)));
 }

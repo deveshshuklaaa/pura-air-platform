@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 
 import '../models/device.dart';
+import '../models/legacy_telemetry.dart';
 import '../services/device_api_client.dart';
 import '../models/telemetry_reading.dart';
 import 'device_repository.dart';
@@ -32,24 +33,39 @@ class FirestoreDeviceRepository implements DeviceRepository {
       StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? userDevicesSub;
       final stateSubs = <String, StreamSubscription<DatabaseEvent>>{};
       final forecastSubs = <String, StreamSubscription<DatabaseEvent>>{};
+      // Legacy ESP1 compatibility only: attached after a legacy /state is seen.
+      final sensorsSubs = <String, StreamSubscription<DatabaseEvent>>{};
 
       final userDevices = <String, Map<String, dynamic>>{};
       final liveStates = <String, Map<String, dynamic>>{};
       final liveForecasts = <String, Map<String, dynamic>>{};
+      final liveSensors = <String, Map<String, dynamic>>{};
+      final legacyTrackers = <String, LegacyFreshnessTracker>{};
       final errors = <String, String>{};
       Timer? freshnessTimer;
       var closed = false;
 
+      Future<void> cancelLegacyFor(String deviceId) async {
+        legacyTrackers.remove(deviceId);
+        liveSensors.remove(deviceId);
+        await sensorsSubs.remove(deviceId)?.cancel();
+      }
+
       Future<void> cancelRealtimeFor(String deviceId) async {
         await stateSubs.remove(deviceId)?.cancel();
         await forecastSubs.remove(deviceId)?.cancel();
+        await cancelLegacyFor(deviceId);
         liveStates.remove(deviceId);
         liveForecasts.remove(deviceId);
         errors.remove(deviceId);
       }
 
       Future<void> cancelAllRealtime() async {
-        final ids = {...stateSubs.keys, ...forecastSubs.keys}.toList();
+        final ids = {
+          ...stateSubs.keys,
+          ...forecastSubs.keys,
+          ...sensorsSubs.keys
+        }.toList();
         for (final id in ids) {
           await cancelRealtimeFor(id);
         }
@@ -68,6 +84,8 @@ class FirestoreDeviceRepository implements DeviceRepository {
                 error: errors[entry.key],
                 state: liveStates[entry.key],
                 forecast: liveForecasts[entry.key],
+                sensors: liveSensors[entry.key],
+                legacyTracker: legacyTrackers[entry.key],
               ),
             )
             .toList()
@@ -77,13 +95,42 @@ class FirestoreDeviceRepository implements DeviceRepository {
         controller.add(devices);
       }
 
+      // Legacy firmware writes MQ135 raw and the upload counter only to
+      // /sensors. Read-only; a denied or failing read must not mark the device
+      // as errored (it only leaves those fields unavailable).
+      void attachLegacySensors(String deviceId) {
+        if (sensorsSubs.containsKey(deviceId)) return;
+        final sensorsRef = _database.ref('devices/$deviceId/sensors');
+        sensorsSubs[deviceId] = sensorsRef.onValue.listen(
+          (event) {
+            final sensors = _asMap(event.snapshot.value);
+            liveSensors[deviceId] = sensors;
+            legacyTrackers[deviceId]?.observeSensors(sensors, DateTime.now());
+            emitDevices();
+          },
+          onError: (_) {
+            liveSensors.remove(deviceId);
+            emitDevices();
+          },
+        );
+      }
+
       void attachRealtime(String deviceId) {
         if (!stateSubs.containsKey(deviceId)) {
           final stateRef = _database.ref('devices/$deviceId/state');
           stateSubs[deviceId] = stateRef.onValue.listen(
             (event) {
               errors.remove(deviceId);
-              liveStates[deviceId] = _asMap(event.snapshot.value);
+              final state = _asMap(event.snapshot.value);
+              liveStates[deviceId] = state;
+              if (isLegacyTelemetry(state)) {
+                (legacyTrackers[deviceId] ??= LegacyFreshnessTracker())
+                    .observeState(state, DateTime.now());
+                attachLegacySensors(deviceId);
+              } else if (legacyTrackers.containsKey(deviceId) ||
+                  sensorsSubs.containsKey(deviceId)) {
+                unawaited(cancelLegacyFor(deviceId));
+              }
               emitDevices();
             },
             onError: (_) {

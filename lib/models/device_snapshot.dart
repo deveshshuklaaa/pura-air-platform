@@ -1,5 +1,7 @@
+import 'legacy_telemetry.dart';
+
 class DeviceSnapshot {
-  final double? co2, pm25Avg, pm10, gasIndex, humidity, temperature;
+  final double? co2, pm1, pm25Avg, pm10, gasIndex, humidity, temperature;
   final int? aqi, aqiTrend, forecast10, forecast30;
   final int? mq135Raw;
   final String aqiCategory;
@@ -8,9 +10,30 @@ class DeviceSnapshot {
   final String mode;
   final String? eventId, error;
   final DateTime? measuredAt, receivedAt, forecastAt;
+
+  /// Legacy ESP1 firmware state (no event_id, uptime clock). See
+  /// legacy_telemetry.dart. Always false for telemetry v2.
+  final bool isLegacy;
+
+  /// Legacy only: liveness derived from app receipt of observed changes.
+  final LegacyFreshness? legacyFreshness;
+
+  /// Legacy only: client (app) receipt time of the last observed change, and
+  /// its age when this snapshot was mapped. Never device time.
+  final DateTime? appReceivedAt;
+  final Duration? appReceivedAge;
+
+  /// Legacy only, display only: the firmware's own mode label
+  /// (SMART/ECO/POWER/IDEAL or 'Unknown') and fan/mist relay states
+  /// (null = unknown). For legacy devices the v2 control fields [mode],
+  /// [fanLevel] and [mist] are inert placeholders that are never shown or
+  /// written: controls are unavailable for legacy firmware.
+  final String? legacyMode;
+  final bool? legacyFan, legacyMist;
   const DeviceSnapshot(
       {required this.co2,
       required this.pm25Avg,
+      this.pm1,
       this.pm10,
       this.mq135Raw,
       required this.aqi,
@@ -30,7 +53,14 @@ class DeviceSnapshot {
       this.receivedAt,
       this.error,
       this.loading = false,
-      this.isTestData = false});
+      this.isTestData = false,
+      this.isLegacy = false,
+      this.legacyFreshness,
+      this.appReceivedAt,
+      this.appReceivedAge,
+      this.legacyMode,
+      this.legacyFan,
+      this.legacyMist});
 
   DeviceSnapshot copyWith(
           {double? co2,
@@ -48,6 +78,7 @@ class DeviceSnapshot {
       DeviceSnapshot(
           co2: co2 ?? this.co2,
           pm25Avg: pm25Avg ?? this.pm25Avg,
+          pm1: pm1,
           pm10: pm10,
           mq135Raw: mq135Raw ?? this.mq135Raw,
           aqi: aqi ?? this.aqi,
@@ -67,5 +98,12 @@ class DeviceSnapshot {
           receivedAt: receivedAt,
           error: error,
           loading: loading,
-          isTestData: isTestData);
+          isTestData: isTestData,
+          isLegacy: isLegacy,
+          legacyFreshness: legacyFreshness,
+          appReceivedAt: appReceivedAt,
+          appReceivedAge: appReceivedAge,
+          legacyMode: legacyMode,
+          legacyFan: legacyFan,
+          legacyMist: legacyMist);
 }

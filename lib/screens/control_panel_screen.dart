@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/device_snapshot.dart';
+import '../models/legacy_telemetry.dart';
 import '../state/device_state.dart';
 import '../repositories/device_repository.dart';
 import '../widgets/control_panel.dart';
@@ -31,6 +33,13 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
     final repo = ref.watch(deviceRepositoryProvider);
     if (device == null) {
       return const Center(child: Text('No device selected.'));
+    }
+    if (device.snapshot.isLegacy) {
+      // Legacy ESP1 firmware does not read devices/<id>/controls: no control
+      // widget and no write path is built. Forget the synced device so a later
+      // telemetry v2 snapshot re-syncs the control values before rendering.
+      _lastDeviceId = null;
+      return LegacyUnitState(snapshot: device.snapshot);
     }
     if (!device.canControl) {
       return const Center(
@@ -68,6 +77,9 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
   }
 
   Future<void> _persistControls(DeviceRepository repo, String deviceId) async {
+    // Defence in depth: never write controls for legacy firmware.
+    final current = ref.read(selectedDeviceProvider);
+    if (current?.deviceId == deviceId && current!.snapshot.isLegacy) return;
     try {
       await repo.updateControls(
         deviceId: deviceId,
@@ -88,10 +100,52 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
 
   void _syncFromDevice() {
     final device = ref.read(selectedDeviceProvider);
-    if (device == null) return;
+    if (device == null || device.snapshot.isLegacy) return;
     _lastDeviceId = device.deviceId;
     _manual = device.snapshot.mode == 'MANUAL';
     _fanLevel = device.snapshot.fanLevel;
     _mist = device.snapshot.mist;
+  }
+}
+
+/// Read-only state of a legacy ESP1 unit, as reported by its firmware.
+/// Contains no interactive control. Used by the Control tab and the legacy
+/// dashboard.
+class LegacyUnitState extends StatelessWidget {
+  final DeviceSnapshot snapshot;
+  final bool padded;
+  const LegacyUnitState(
+      {super.key, required this.snapshot, this.padded = true});
+
+  @override
+  Widget build(BuildContext context) {
+    final s = snapshot;
+    final rows = [
+      ('Mode', s.legacyMode ?? 'Unknown', 'legacy-mode'),
+      ('Fan', legacySwitchLabel(s.legacyFan), 'legacy-fan'),
+      ('Mist', legacySwitchLabel(s.legacyMist), 'legacy-mist'),
+    ];
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SectionHeader(
+          title: 'Unit state',
+          subtitle: 'Reported by the unit (read-only)',
+        ),
+        const Text(legacyControlsUnavailableMessage,
+            key: Key('legacy-controls-unavailable')),
+        const SizedBox(height: 8),
+        for (final (label, value, key) in rows)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: Text(label),
+            trailing: Text(value, key: Key(key)),
+          ),
+      ],
+    );
+    return padded
+        ? ListView(padding: const EdgeInsets.all(16), children: [content])
+        : content;
   }
 }

@@ -101,15 +101,14 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             Padding(
               padding: const EdgeInsets.only(right: 16, top: 8, bottom: 8),
               child: Chip(
-                label: Text(device.online ? 'Online' : 'Offline'),
-                backgroundColor: device.online
-                    ? Colors.greenAccent.withValues(alpha: 0.15)
-                    : Colors.redAccent.withValues(alpha: 0.15),
+                label: Text(device.statusLabel),
+                backgroundColor:
+                    _statusColor(device).withValues(alpha: 0.15),
                 labelStyle: TextStyle(
-                  color: device.online ? Colors.greenAccent : Colors.redAccent,
+                  color: _statusColor(device),
                 ),
                 side: BorderSide(
-                  color: device.online ? Colors.greenAccent : Colors.redAccent,
+                  color: _statusColor(device),
                 ),
               ),
             ),
@@ -161,3 +160,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     );
   }
 }
+
+/// Legacy "checking" is neither online nor offline. v2 devices are never
+/// checking, so their colours are unchanged.
+Color _statusColor(Device device) => device.checking
+    ? Colors.amberAccent
+    : (device.online ? Colors.greenAccent : Colors.redAccent);

@@ -61,11 +61,13 @@ class DeviceCardWidget extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        online ? 'Online' : 'Offline',
+                        device.statusLabel,
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: online
-                              ? theme.colorScheme.secondary
-                              : Colors.redAccent,
+                          color: device.checking
+                              ? Colors.amber
+                              : online
+                                  ? theme.colorScheme.secondary
+                                  : Colors.redAccent,
                         ),
                       ),
                       const SizedBox(height: 6),
