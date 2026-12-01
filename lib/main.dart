@@ -16,7 +16,7 @@ Future<void> main() async {
     await Firebase.initializeApp();
     await NotificationService.initialize();
   } catch (_) {
-    // Firebase may be unavailable during initial setup; app will fall back to mock data.
+    // Auth/telemetry providers surface unavailable state; never substitute mock readings.
   }
   runApp(const ProviderScope(child: PuraAirApp()));
 }

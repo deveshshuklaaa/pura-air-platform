@@ -46,6 +46,10 @@ class DeviceDashboardScreen extends ConsumerWidget {
             value: measurementLabel(s.pm10, 'µg/m³'),
             metric: 'pm10'),
         _MetricCard(
+            label: 'MQ-135 raw (ADC counts)',
+            value: measurementLabel(s.mq135Raw, 'counts'),
+            metric: 'mq135'),
+        _MetricCard(
             label: 'Gas index (prototype)',
             value: measurementLabel(s.gasIndex, ''),
             metric: 'gas'),

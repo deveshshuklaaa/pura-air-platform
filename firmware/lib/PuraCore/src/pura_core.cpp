@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 namespace pura {
 bool identifier(const std::string& v, size_t limit) {
@@ -22,6 +23,7 @@ bool privateIpv4(const std::string& host) {
 bool fresh(uint64_t sampled, uint64_t now, uint64_t maxAge) { return sampled <= now && now - sampled <= maxAge; }
 static uint16_t word(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
 bool PmsDecoder::feed(uint8_t byte, uint64_t now) {
+  if (model_ != PmsModel::Pms5003 && model_ != PmsModel::Pms7003) return false;
   if (used_ && now - lastByte_ > 500) { used_ = 0; ++errors_; }
   lastByte_ = now;
   if (used_ == 0) { if (byte == 0x42) bytes_[used_++] = byte; return false; }
@@ -88,7 +90,8 @@ bool Clock::at(uint64_t sampled, uint64_t now, uint64_t& epochMs) const {
 }
 static bool range(double n, double lo, double hi) { return std::isfinite(n) && n >= lo && n <= hi; }
 bool valid(const Event& e) {
-  return identifier(e.deviceId, 128) && identifier(e.eventId, 96) && e.sequence <= kMaxSafeInteger &&
+  return (e.source == EventSource::Hardware || e.source == EventSource::Simulator) &&
+    identifier(e.deviceId, 128) && identifier(e.eventId, 96) && e.sequence <= kMaxSafeInteger &&
     e.timestamp > 0 && e.timestamp <= kMaxSafeInteger && range(e.pm1, 0, 5000) && range(e.pm25, 0, 5000) && range(e.pm10, 0, 5000) &&
     (!e.scdAvailable || (range(e.co2, 1, 50000) && range(e.temperature, -40, 85) && range(e.humidity, 0, 100))) &&
     (!e.mqAvailable || (e.mq135Raw >= 0 && e.mq135Raw <= 4095));
@@ -96,10 +99,12 @@ bool valid(const Event& e) {
 bool serialize(const Event& e, std::string& json) {
   json.clear(); if (!valid(e)) return false;
   char base[640];
-  std::snprintf(base, sizeof(base), "{\"device_id\":\"%s\",\"event_id\":\"%s\",\"sequence\":%s,\"timestamp\":%s,\"source\":\"hardware\",\"pm1\":%.2f,\"pm25\":%.2f,\"pm10\":%.2f",
-      e.deviceId.c_str(), e.eventId.c_str(), std::to_string(e.sequence).c_str(), std::to_string(e.timestamp).c_str(), e.pm1, e.pm25, e.pm10);
+  std::snprintf(base, sizeof(base), "{\"device_id\":\"%s\",\"event_id\":\"%s\",\"sequence\":%s,\"timestamp\":%s,\"source\":\"%s\",\"pm1\":%.2f,\"pm25\":%.2f,\"pm10\":%.2f",
+      e.deviceId.c_str(), e.eventId.c_str(), std::to_string(e.sequence).c_str(), std::to_string(e.timestamp).c_str(),
+      e.source == EventSource::Hardware ? "hardware" : "simulator", e.pm1, e.pm25, e.pm10);
   json = base;
-  if (e.scdAvailable) { char fields[160]; std::snprintf(fields, sizeof(fields), ",\"co2\":%.0f,\"temperature\":%.4f,\"humidity\":%.4f", e.co2, e.temperature, e.humidity); json += fields; }
+  // Preserve supplied SCD values without imposing new rounding/calibration.
+  if (e.scdAvailable) { char fields[160]; std::snprintf(fields, sizeof(fields), ",\"co2\":%.17g,\"temperature\":%.17g,\"humidity\":%.17g", e.co2, e.temperature, e.humidity); json += fields; }
   if (e.mqAvailable) json += ",\"mq135_raw\":" + std::to_string(e.mq135Raw);
   json += '}'; return true;
 }
@@ -135,5 +140,20 @@ void Outbox::tick(HttpTransport& http, bool wifi, bool timeValid, uint64_t now) 
   if (!(status <= 0 || status == 408 || status == 429 || status >= 500)) { ++rejected; pop(); return; }
   if (p.attempts >= 8) { ++exhausted; pop(); return; }
   p.due = now + std::min<uint64_t>(60000, 1000ULL << (p.attempts - 1));
+}
+TelemetryPipeline::TelemetryPipeline(std::string deviceId, std::string bootId,
+                                     uint64_t warmupMs, uint64_t intervalMs)
+    : deviceId_(std::move(deviceId)), bootId_(std::move(bootId)),
+      warmupMs_(warmupMs), intervalMs_(intervalMs) {}
+bool TelemetryPipeline::capture(const SensorSnapshot& sample, const Clock& clock, uint64_t now) {
+  if (now < warmupMs_ || now < nextEvent_ || outbox_.unauthorized() || sequence_ >= kMaxSafeInteger) return false;
+  nextEvent_ = now + intervalMs_;
+  Event event;
+  const bool mqFresh = sample.mqAvailable && fresh(sample.mqSampled, now, 2000);
+  if (!assemble(deviceId_, bootId_, sequence_ + 1, sample.pm, sample.scd,
+                sample.mqRaw, mqFresh, clock, now, event)) return false;
+  if (!outbox_.enqueue(event)) return false;
+  ++sequence_;
+  return true;
 }
 }

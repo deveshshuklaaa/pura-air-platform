@@ -100,3 +100,35 @@ test('late arrivals, queue saturation and multiple workers retain timestamp/orde
   assert.equal((await db.collection('devices/PA-SIM/history').get()).size, 2);
   assert.equal((await rtdb.ref('devices/PA-SIM/state/event_id').get()).val(), events[2].event_id);
 });
+
+test('authorized realtime listener receives backend changes and MQ absence without manual database edits', { timeout: 45000 }, async () => {
+  const owner = env.authenticatedContext('owner', { firebase: { sign_in_provider: 'password', identities: {} } });
+  const ref = owner.database().ref('devices/PA-SIM/state');
+  const seen = new Map(); let failure;
+  const listener = (snapshot) => { const value = snapshot.val(); if (value?.event_id) seen.set(value.event_id, value); };
+  ref.on('value', listener, (error) => { failure = error; });
+  try {
+    const events = generateEvents({ runId: 'realtime-listener' });
+    events[0].mq135_raw = 0; delete events[1].mq135_raw;
+    for (const event of events) {
+      await sendEvent(url, key, event); await telemetry.processNext();
+      const deadline = Date.now() + 8000;
+      while (!seen.has(event.event_id)) {
+        if (failure) throw failure;
+        if (Date.now() > deadline) throw Error('realtime_notification_timeout');
+        await pause();
+      }
+      const live = seen.get(event.event_id);
+      assert.equal(live.pm25, event.pm25); assert.equal(live.pm10, event.pm10);
+      assert.equal(live.mq135_raw, event.mq135_raw);
+      assert.equal('mq135_raw' in live, 'mq135_raw' in event);
+      assert.equal(live.source, 'simulator');
+      assert.equal(live.timestamp, event.timestamp);
+    }
+    assert.equal(seen.size, 3);
+    const history = await db.collection('devices/PA-SIM/history').get();
+    assert.equal(history.size, 3);
+    const missing = history.docs.find((doc) => doc.data().event_id === events[1].event_id).data();
+    assert.equal('mq135_raw' in missing, false);
+  } finally { ref.off('value', listener); }
+});

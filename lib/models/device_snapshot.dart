@@ -1,6 +1,7 @@
 class DeviceSnapshot {
   final double? co2, pm25Avg, pm10, gasIndex, humidity, temperature;
   final int? aqi, aqiTrend, forecast10, forecast30;
+  final int? mq135Raw;
   final String aqiCategory;
   final int fanLevel;
   final bool mist, isTestData, loading;
@@ -11,6 +12,7 @@ class DeviceSnapshot {
       {required this.co2,
       required this.pm25Avg,
       this.pm10,
+      this.mq135Raw,
       required this.aqi,
       required this.aqiCategory,
       required this.aqiTrend,
@@ -34,6 +36,7 @@ class DeviceSnapshot {
           {double? co2,
           double? pm25Avg,
           int? aqi,
+          int? mq135Raw,
           String? aqiCategory,
           int? aqiTrend,
           double? gasIndex,
@@ -46,6 +49,7 @@ class DeviceSnapshot {
           co2: co2 ?? this.co2,
           pm25Avg: pm25Avg ?? this.pm25Avg,
           pm10: pm10,
+          mq135Raw: mq135Raw ?? this.mq135Raw,
           aqi: aqi ?? this.aqi,
           aqiCategory: aqiCategory ?? this.aqiCategory,
           aqiTrend: aqiTrend ?? this.aqiTrend,

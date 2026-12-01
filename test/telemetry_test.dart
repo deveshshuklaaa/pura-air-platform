@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:fl_chart/fl_chart.dart';
@@ -49,6 +50,7 @@ void main() {
     expect(device.snapshot.pm25Avg, 19.6);
     expect(device.snapshot.pm10, 45);
     expect(device.snapshot.co2, 460);
+    expect(device.snapshot.mq135Raw, state['mq135_raw']);
     expect(device.snapshot.humidity, 48);
     expect(device.snapshot.temperature, 23.6);
     expect(device.snapshot.isTestData, true);
@@ -70,6 +72,72 @@ void main() {
         TelemetryReading.parse({'timestamp': state['timestamp'], 'pm25': null});
     expect(row!.pm25, isNull);
     expect(row.indicator, isNull);
+  });
+  test('MQ raw is an optional integer ADC count, including reported zero', () {
+    for (final value in [null, '603', false, -1, 4096, 12.5, double.nan]) {
+      expect(map(raw: {'mq135_raw': value}).snapshot.mq135Raw, isNull);
+    }
+    expect(map(raw: {'mq135_raw': 0}).snapshot.mq135Raw, 0);
+    expect(map(raw: {'mq135_raw': 4095}).snapshot.mq135Raw, 4095);
+    expect(map().snapshot.copyWith(mist: true).mq135Raw, state['mq135_raw']);
+  });
+  test('missing Firebase fails visibly instead of selecting mock telemetry',
+      () async {
+    final container = ProviderContainer(overrides: [
+      useFirebaseProvider.overrideWithValue(false),
+    ]);
+    addTearDown(container.dispose);
+    final repo = container.read(deviceRepositoryProvider);
+    await expectLater(repo.watchDevices(), emitsError(isA<Exception>()));
+    await expectLater(
+        repo.validateDeviceId('PA-SIM'), throwsA(isA<Exception>()));
+  });
+  testWidgets(
+      'open dashboard reacts to successive stream events and optional omission',
+      (tester) async {
+    final updates = StreamController<List<Device>>.broadcast();
+    final container = ProviderContainer(overrides: [
+      devicesStreamProvider.overrideWith((ref) => updates.stream),
+      selectedDeviceHistoryProvider.overrideWith((ref) => Stream.value([])),
+    ]);
+    await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child:
+            const MaterialApp(home: Scaffold(body: DeviceDashboardScreen()))));
+    await tester.pump();
+    expect(find.text('No device selected.'), findsOneWidget);
+    updates.add([map()]);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.byKey(const Key('metric-mq135')), 200);
+    expect(tester.widget<Text>(find.byKey(const Key('metric-mq135'))).data,
+        '${state['mq135_raw']} counts');
+    final changed = Map<String, dynamic>.from(state)
+      ..['event_id'] = '${state['event_id']}-stream2'
+      ..['sequence'] = 4
+      ..['timestamp'] = (state['timestamp'] as num).toInt() + 1000
+      ..['server_received_at'] =
+          (state['server_received_at'] as num).toInt() + 1000
+      ..['pm25'] = rows.first.pm25
+      ..['mq135_raw'] = 0;
+    updates.add([map(raw: changed)]);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.byKey(const Key('metric-mq135'))).data,
+        '0 counts');
+    expect(tester.widget<Text>(find.byKey(const Key('metric-pm25'))).data,
+        '${rows.first.pm25} µg/m³');
+    changed.remove('mq135_raw');
+    changed['event_id'] = '${state['event_id']}-stream3';
+    changed['sequence'] = 5;
+    updates.add([map(raw: changed, at: now.add(const Duration(minutes: 3)))]);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.byKey(const Key('metric-mq135'))).data,
+        'Unavailable');
+    await tester.scrollUntilVisible(
+        find.textContaining('Stale / offline'), -200);
+    expect(find.textContaining('Stale / offline'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    container.dispose();
+    await updates.close();
   });
   test(
       'stored online true cannot override stale measurements or live read errors',

@@ -3,6 +3,7 @@
 // WROOM-DA reserves GPIO25 internally: enabling this reported combination must fail.
 #define PURA_SENSOR_IO_ENABLED false
 #define PURA_REPORTED_WROOM_DA true
+#define PURA_PMS_MODEL 0 // Exact sensor label unverified; do not enable until identified.
 #define PURA_PMS_RX 25  // PMS7003 TX -> ESP1 RX; conflicts with reported DA module.
 #define PURA_PMS_TX 26  // ESP1 TX -> PMS7003 RX; no sensor commands are implemented.
 #define PURA_I2C_SDA 21

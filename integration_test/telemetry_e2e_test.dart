@@ -61,6 +61,7 @@ void main() {
     expect(device.snapshot.pm25Avg, 19.6);
     expect(device.snapshot.pm10, 45);
     expect(device.snapshot.co2, 460);
+    expect(device.snapshot.mq135Raw, 603);
     expect(device.online, true);
     expect(device.snapshot.isTestData, true);
     await tester.tap(find.text('Dashboard'));
@@ -71,6 +72,8 @@ void main() {
         '45 µg/m³');
     expect(tester.widget<Text>(find.byKey(const Key('metric-co2'))).data,
         '460 ppm');
+    expect(tester.widget<Text>(find.byKey(const Key('metric-mq135'))).data,
+        '603 counts');
     expect(find.text('SIMULATED TEST DATA'), findsWidgets);
     await tester.tap(find.text('History'));
     await tester.pumpAndSettle();

@@ -5,7 +5,7 @@ import '../models/device.dart';
 import '../models/telemetry_reading.dart';
 import '../repositories/device_repository.dart';
 import '../repositories/firestore_device_repository.dart';
-import '../repositories/mock_device_repository.dart';
+import '../repositories/unavailable_device_repository.dart';
 
 final useFirebaseProvider = Provider<bool>((ref) {
   return Firebase.apps.isNotEmpty;
@@ -13,7 +13,9 @@ final useFirebaseProvider = Provider<bool>((ref) {
 
 final deviceRepositoryProvider = Provider<DeviceRepository>((ref) {
   final useFirebase = ref.watch(useFirebaseProvider);
-  return useFirebase ? FirestoreDeviceRepository() : MockDeviceRepository();
+  return useFirebase
+      ? FirestoreDeviceRepository()
+      : UnavailableDeviceRepository();
 });
 
 final devicesStreamProvider = StreamProvider<List<Device>>((ref) {

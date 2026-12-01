@@ -12,7 +12,7 @@ bool validHost(const std::string& host);
 bool fresh(uint64_t sampled, uint64_t now, uint64_t maxAge);
 
 struct PmReading { uint16_t pm1 = 0, pm25 = 0, pm10 = 0; uint64_t sampled = 0; bool valid = false; };
-enum class PmsModel { Pms5003, Pms7003 };
+enum class PmsModel { Unconfigured = 0, Pms5003 = 5003, Pms7003 = 7003 };
 class PmsDecoder {
  public:
   explicit PmsDecoder(PmsModel model = PmsModel::Pms5003) : model_(model) {}
@@ -29,6 +29,14 @@ class PmsDecoder {
 };
 
 struct ScdReading { double co2 = 0, temperature = 0, humidity = 0; uint64_t sampled = 0; bool valid = false; };
+// Value-only handoff: never share a decoder, clock or mutable outbox across tasks.
+struct SensorSnapshot {
+  PmReading pm;
+  ScdReading scd;
+  int mqRaw = -1;
+  uint64_t mqSampled = 0;
+  bool mqAvailable = false;
+};
 uint8_t crc8(const uint8_t* data, size_t size);
 bool decodeScd(const uint8_t* bytes, size_t size, uint64_t now, ScdReading& out);
 class I2cBus {
@@ -58,6 +66,7 @@ class Clock {
  private:
   uint64_t epoch_ = 0, anchor_ = 0;
 };
+enum class EventSource { Hardware, Simulator };
 struct Event {
   std::string deviceId, eventId;
   uint64_t sequence = 0, timestamp = 0;
@@ -65,6 +74,7 @@ struct Event {
   bool scdAvailable = false, mqAvailable = false;
   double co2 = 0, temperature = 0, humidity = 0;
   int mq135Raw = 0;
+  EventSource source = EventSource::Hardware;
 };
 bool valid(const Event& event);
 bool serialize(const Event& event, std::string& json);
@@ -102,5 +112,23 @@ class Outbox {
   size_t head_ = 0, count_ = 0;
   bool unauthorized_ = false;
   void pop();
+};
+
+// Owned exclusively by the network worker; acquisition never calls transmit().
+class TelemetryPipeline {
+ public:
+  TelemetryPipeline(std::string deviceId, std::string bootId,
+                    uint64_t warmupMs = 30000, uint64_t intervalMs = 10000);
+  bool capture(const SensorSnapshot& sample, const Clock& clock, uint64_t now);
+  void transmit(HttpTransport& http, bool wifi, bool timeValid, uint64_t now) {
+    outbox_.tick(http, wifi, timeValid, now);
+  }
+  const Outbox& outbox() const { return outbox_; }
+  uint64_t sequence() const { return sequence_; }
+ private:
+  std::string deviceId_, bootId_;
+  Outbox outbox_;
+  uint64_t warmupMs_, intervalMs_;
+  uint64_t sequence_ = 0, nextEvent_ = 0;
 };
 }

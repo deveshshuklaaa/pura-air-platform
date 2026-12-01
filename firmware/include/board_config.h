@@ -13,6 +13,9 @@
 #ifndef PURA_PMS_TX
 #define PURA_PMS_TX -1
 #endif
+#ifndef PURA_PMS_MODEL
+#define PURA_PMS_MODEL 0 // Unidentified: explicitly select 5003 or 7003 after inspection.
+#endif
 #ifndef PURA_ESP2_RX
 #define PURA_ESP2_RX -1
 #endif
@@ -68,6 +71,7 @@
 
 namespace board {
 constexpr bool sensorIo = PURA_SENSOR_IO_ENABLED;
+constexpr int pmsModel = PURA_PMS_MODEL;
 constexpr int pmsRx = PURA_PMS_RX, sda = PURA_I2C_SDA, scl = PURA_I2C_SCL;
 constexpr int pmsTx = PURA_PMS_TX, esp2Rx = PURA_ESP2_RX, esp2Tx = PURA_ESP2_TX;
 constexpr bool reportedWroomDa = PURA_REPORTED_WROOM_DA;
@@ -83,6 +87,7 @@ constexpr unsigned long pmsWarmupMs = 30000;
 constexpr unsigned long mqWarmupMs = 48UL * 60 * 60 * 1000;
 constexpr unsigned long eventIntervalMs = 10000;
 static_assert(!sensorIo || (pmsRx >= 0 && sda >= 0 && scl >= 0), "Review/configure sensor pins first");
+static_assert(!sensorIo || pmsModel == 5003 || pmsModel == 7003, "Identify/configure PMS model 5003 or 7003 before sensor I/O");
 static_assert(!sensorIo || (pmsRx != sda && pmsRx != scl && sda != scl), "Sensor pins must differ");
 // Restrict this provisional classic ESP32 build to ADC1 inputs; ADC2 conflicts with Wi-Fi.
 static_assert(!mqEnabled || (sensorIo && mqAdc >= 32 && mqAdc <= 39 && mqAdc != pmsRx && mqAdc != sda && mqAdc != scl), "MQ requires reviewed ADC1 pin and sensor I/O");

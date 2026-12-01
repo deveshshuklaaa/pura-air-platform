@@ -19,6 +19,11 @@ DateTime? telemetryTime(dynamic value) {
   return DateTime.fromMillisecondsSinceEpoch(value.toInt());
 }
 
+int? mq135Counts(dynamic value) {
+  final raw = measurement(value, max: 4095);
+  return raw != null && raw % 1 == 0 ? raw.toInt() : null;
+}
+
 int? indicatorValue(Map<String, dynamic>? data, String key) {
   if (data?['indicator_version'] != indicatorVersion) return null;
   final value = measurement(data?[key]);
@@ -86,6 +91,7 @@ Device mapTelemetryDevice(
           co2: measurement(state?['co2'], max: 50000),
           pm25Avg: measurement(state?['pm25'], max: 5000),
           pm10: measurement(state?['pm10'], max: 5000),
+          mq135Raw: mq135Counts(state?['mq135_raw']),
           aqi: aqi,
           aqiCategory:
               aqi == null ? 'Unavailable' : 'Prototype band ${aqi ~/ 100 + 1}',

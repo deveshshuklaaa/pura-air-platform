@@ -151,6 +151,52 @@ int main(int argc, char** argv) {
     CHECK(!privateIpv4("8.8.8.8") && !privateIpv4("127.0.0.1") && !privateIpv4("192.168.1.20.evil"));
     CHECK(!validHost("localhost") && !validHost("https://host/key")); auto a=fixture(), b=fixture(); b.eventId="anotherboot-1"; CHECK(a.eventId!=b.eventId);
   });
+  test("unidentified PMS model never accepts an otherwise valid packet", [] {
+    PmsDecoder unset(PmsModel::Unconfigured); CHECK(!feed(unset, frame(), 30000));
+    CHECK(!unset.reading().valid);
+  });
+  test("pipeline requires warmup, real PM and synchronized clock before creating an event", [] {
+    TelemetryPipeline pipeline("PA-FW-FIXTURE", "boot"); Clock c; SensorSnapshot sample;
+    CHECK(!pipeline.capture(sample,c,29999)); CHECK(!pipeline.capture(sample,c,30000));
+    sample.pm={11,19,45,40000,true}; CHECK(!pipeline.capture(sample,c,40000));
+    c.synchronize(1792585800000ULL,0); sample.pm.sampled=50000;
+    sample.mqRaw=0; sample.mqAvailable=true; sample.mqSampled=50000;
+    CHECK(pipeline.capture(sample,c,50000)); CHECK(pipeline.sequence()==1);
+    Http http; http.status=202; pipeline.transmit(http,true,true,50000);
+    CHECK(http.payloads[0].find("\"mq135_raw\":0")!=std::string::npos);
+    CHECK(http.payloads[0].find("co2")==std::string::npos);
+    CHECK(http.payloads[0].find("\"timestamp\":1792585850000")!=std::string::npos);
+  });
+  test("pipeline freezes identity, original time and measurements across transport retries", [] {
+    TelemetryPipeline pipeline("PA-FW-FIXTURE", "boot"); Clock c; c.synchronize(1792585800000ULL,0);
+    SensorSnapshot sample; sample.pm={11,19,45,30000,true};
+    CHECK(pipeline.capture(sample,c,30000)); Http http;
+    pipeline.transmit(http,true,true,30000); sample.pm.pm25=999; sample.pm.sampled=31000;
+    CHECK(!pipeline.capture(sample,c,31000)); http.status=202;
+    pipeline.transmit(http,true,true,31000);
+    CHECK(http.payloads.size()==2 && http.payloads[0]==http.payloads[1]);
+    CHECK(http.payloads[1].find("999.00")==std::string::npos);
+  });
+  test("pipeline queue stays bounded offline and resumes without identity reuse", [] {
+    TelemetryPipeline pipeline("PA-FW-FIXTURE", "boot"); Clock c; c.synchronize(1792585800000ULL,0); Http http;
+    SensorSnapshot sample;
+    for(unsigned i=0;i<4;++i) { const uint64_t now=30000+i*10000; sample.pm={11,19,45,now,true}; CHECK(pipeline.capture(sample,c,now)); pipeline.transmit(http,false,true,now); }
+    sample.pm.sampled=70000; CHECK(!pipeline.capture(sample,c,70000));
+    CHECK(pipeline.outbox().size()==4 && pipeline.sequence()==4 && http.payloads.empty());
+    http.status=202; for(unsigned i=0;i<4;++i)pipeline.transmit(http,true,true,70000+i);
+    sample.pm.sampled=80000; CHECK(pipeline.capture(sample,c,80000)); CHECK(pipeline.sequence()==5);
+    pipeline.transmit(http,true,true,80000); CHECK(http.payloads.back().find("boot-5")!=std::string::npos);
+  });
+  test("delayed snapshots do not refresh sample timestamps or retain stale optional values", [] {
+    Clock c; c.synchronize(1792585800000ULL,0); SensorSnapshot sample;
+    sample.pm={11,19,45,19000,true}; TelemetryPipeline stale("PA-FW-FIXTURE", "stale");
+    CHECK(!stale.capture(sample,c,30000));
+    sample.pm.sampled=30000; sample.scd={460,23,48,0,true}; sample.mqAvailable=true; sample.mqRaw=603; sample.mqSampled=27000;
+    TelemetryPipeline current("PA-FW-FIXTURE", "current"); CHECK(current.capture(sample,c,30000));
+    Http http; http.status=202; current.transmit(http,true,true,35000);
+    CHECK(http.payloads[0].find("mq135_raw")==std::string::npos && http.payloads[0].find("co2")==std::string::npos);
+    CHECK(http.payloads[0].find("\"timestamp\":1792585830000")!=std::string::npos);
+  });
   std::cerr<<"HOST_TESTS_PASS count="<<passed<<'\n'; return 0;
  } catch(const std::exception& e) { std::cerr<<"FAIL "<<e.what()<<'\n'; return 1; }
 }
