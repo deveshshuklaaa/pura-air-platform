@@ -1,6 +1,7 @@
 'use strict';
-// P1b decision policy (decision.js). TPF outputs are built by hand so each rule is exercised exactly;
-// the last tests run the real pipeline (cleanSamples -> tpf -> decide). All data is synthetic.
+// Decision policy (decision.js; P1b, amended in P2 per owner decisions F1-F3). TPF outputs are built by
+// hand so each rule is exercised exactly; the last tests run the real pipeline (cleanSamples -> tpf ->
+// decide). All data is synthetic.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,11 +14,13 @@ const T0 = Date.UTC(2026, 11, 2, 12);
 const S = 1000;
 const PM = { warn: 25, action: 35 };
 // A TPF output with only the fields decide() reads.
-const out = (parameter, status, { current = 10, slope = 0, action = 35, eta = null } = {}) => ({
-  parameter, status, current, slope_per_min: slope, threshold_action: action, eta_s: eta,
+const out = (parameter, status, { current = 10, slope = 0, action = 35, warn = 25, eta = null } = {}) => ({
+  parameter, status, current, slope_per_min: slope, threshold_action: action, threshold_warn: warn, eta_s: eta,
 });
-const clearPm = () => ({ pm25: out('pm25', 'CLEAR'), pm10: out('pm10', 'CLEAR', { action: 100 }) });
-const humid = (sec, rh) => ({ t_ms: T0 + sec * S, humidity: rh });
+const clearPm = () => ({ pm25: out('pm25', 'CLEAR'), pm10: out('pm10', 'CLEAR', { action: 100, warn: 50 }) });
+const noPm = () => ({ pm25: out('pm25', 'INSUFFICIENT_DATA'), pm10: out('pm10', 'INSUFFICIENT_DATA') });
+// A fresh latest clean sample (receipt time = the evaluation time) with humidity and the device's fan.
+const humid = (sec, rh, deviceFan = undefined) => ({ t_ms: T0 + sec * S, humidity: rh, device_fan: deviceFan });
 
 // Runs decide() over [sec, tpfOutputs, latestClean] steps, threading the state.
 function run(steps, profile = {}, state = initialPolicyState()) {
@@ -29,6 +32,18 @@ function run(steps, profile = {}, state = initialPolicyState()) {
     results.push({ sec, ...r });
   }
   return results;
+}
+
+// --- Real pipeline: RTDB events -> cleanSamples -> tpf -> decide ---
+
+function pipeline(events, nowSec) {
+  const { samples } = cleanSamples(events);
+  const now = T0 + nowSec * S;
+  const outputs = {};
+  for (const [parameter, thresholds] of [['pm25', PM], ['pm10', { warn: 50, action: 100 }]]) {
+    outputs[parameter] = tpf.evaluateParameter({ parameter, samples: toTpfSamples(samples, parameter), now, thresholds });
+  }
+  return { outputs, latest: samples.at(-1) };
 }
 
 test('PM spike: fan ON only after K = 3 consecutive APPROACHING/EXCEEDED evaluations', () => {
@@ -95,38 +110,95 @@ test('CO2 rise: ventilate alert with eta, fan unchanged (ON or OFF)', () => {
   assert.equal(run([[0, { ...clearPm(), co2: out('co2', 'CLEAR') }]])[0].alerts.length, 0);
 });
 
-test('PM INSUFFICIENT_DATA: previous fan kept up to 120 s, then fan ON and mist OFF', () => {
-  const none = { pm25: out('pm25', 'INSUFFICIENT_DATA'), pm10: out('pm10', 'INSUFFICIENT_DATA') };
-  const r = run([[0, none, humid(0, 30)], [60, none, humid(60, 30)], [120, none, humid(120, 30)], [130, none, humid(130, 30)]]);
-  assert.deepEqual(r.map((x) => [x.fan, x.mist]), [[false, false], [false, false], [false, false], [true, false]]);
-  assert.match(r[3].reasons.join(), /fan ON \(fail-safe\), mist OFF/);
-  // Missing outputs count as insufficient too; one sufficient PM parameter is enough to decide.
-  assert.equal(run([[0, {}], [200, {}]])[1].fan, true);
-  assert.equal(run([[0, { pm25: out('pm25', 'CLEAR') }], [200, { pm25: out('pm25', 'CLEAR') }]])[1].fan, false);
+test('F3: device data stale (no new counter > 120 s on receipt time) -> fan ON, mist OFF', () => {
+  // Latest clean sample received at 0 s; evaluations later with no newer sample.
+  const latest = humid(0, 30, false);
+  const r = run([[0, clearPm(), latest], [120, clearPm(), latest], [121, clearPm(), latest]]);
+  assert.deepEqual(r.map((x) => x.fan), [false, false, true]); // 120 s is still fresh
+  assert.match(r[2].reasons.join(), /device data stale \(no new sensors\.counter for more than 120 s\): fan ON, mist OFF/);
+  assert.equal(r[2].mist, false);
+  // No data at all is stale too, and the fail-safe overrides the minimum OFF time.
+  assert.equal(decide({}, null, initialPolicyState(), T0, {}).fan, true);
+  const hot = { pm25: out('pm25', 'EXCEEDED', { current: 40 }), pm10: out('pm10', 'CLEAR', { action: 100, warn: 50 }) };
+  const steps = [[0, hot], [10, hot], [20, hot]];
+  for (let sec = 30; sec <= 330; sec += 10) steps.push([sec, clearPm()]); // fan OFF at 330 s
+  steps.push([340, clearPm(), humid(200, 50)]); // stale 10 s after OFF: fan ON regardless of min OFF
+  const fs = run(steps);
+  assert.deepEqual([fs.at(-2).fan, fs.at(-1).fan], [false, true]);
+  // A running mist stops on the stale fail-safe.
+  const m = run([[0, clearPm(), humid(0, 30)], [10, clearPm(), humid(10, 30)], [200, clearPm(), humid(10, 30)]]);
+  assert.deepEqual(m.map((x) => x.mist), [true, true, false]);
 });
 
-test('dry air: mist limited to 300 s, then a forced mist-free PM sensing window', () => {
+test('F3: fresh device, insufficient PM history -> hold the device fan, mist OFF ("service warming up")', () => {
+  for (const deviceFan of [true, false]) {
+    const r = run([[0, noPm(), humid(0, 30, deviceFan)], [200, noPm(), humid(200, 30, deviceFan)]]);
+    assert.deepEqual(r.map((x) => [x.fan, x.mist]), [[deviceFan, false], [deviceFan, false]]);
+    assert.match(r[0].reasons.join(), /service warming up \(PM history insufficient\): holding the device's fan/);
+  }
+  // Unknown device fan: keep the policy's previous fan.
+  assert.equal(run([[0, noPm(), humid(0, 30)]])[0].fan, false);
+});
+
+test('F3: a cold start with fresh device data never forces the fan ON', () => {
+  // 0-300 s at 5 s: TPF still warming up (INSUFFICIENT_DATA), device fresh with fan OFF.
+  const steps = Array.from({ length: 61 }, (_, k) => [k * 5, noPm(), humid(k * 5, 50, false)]);
+  const r = run(steps);
+  assert.ok(r.every((x) => x.fan === false && x.mist === false));
+  // And through the real pipeline (ingest-clean -> tpf -> decide) from the first sample on.
+  let state = initialPolicyState();
+  const events = [];
+  for (let sec = 0; sec <= 300; sec += 5) {
+    events.push({ received_at_ms: T0 + sec * S, sensors: { counter: 200 + sec / 5, pm25: 10, pm10: 15, humidity: 50 }, state: { fan: false, mist: false, mode: 'SMART' } });
+    const { outputs, latest } = pipeline(events, sec);
+    const d = decide(outputs, latest, state, T0 + sec * S, {});
+    assert.equal(d.fan, false, `t=${sec}`);
+    state = d.nextPolicyState;
+  }
+});
+
+test('F1: mist limited to 180 s, then "PM unmeasured (mist)" until settle + sensing, then normal rules', () => {
   const steps = [];
   for (let sec = 0; sec <= 700; sec += 10) {
     // While mist runs and until clean PM refills, TPF reports PM INSUFFICIENT_DATA (flags exclude it).
-    const pm = sec > 60 && sec < 560 ? { pm25: out('pm25', 'INSUFFICIENT_DATA'), pm10: out('pm10', 'INSUFFICIENT_DATA') } : clearPm();
-    steps.push([sec, pm, humid(sec, 30)]);
+    const pm = sec > 60 && sec < 560 ? noPm() : clearPm();
+    steps.push([sec, pm, humid(sec, 30, false)]);
   }
   const r = run(steps);
-  const mistOn = r.filter((x) => x.mist).map((x) => x.sec);
-  // ON at 0 s, OFF at 300 s (max); lockout 120 + 60 s and PM refill keep it OFF until clean PM at 560 s.
-  assert.equal(mistOn[0], 0);
-  assert.equal(r.find((x) => x.sec === 290).mist, true);
-  assert.equal(r.find((x) => x.sec === 300).mist, false);
-  assert.match(r.find((x) => x.sec === 300).reasons.join(), /maximum 300 s reached; mist-free PM sensing window follows/);
-  assert.match(r.find((x) => x.sec === 400).reasons.join(), /mist-free PM sensing window \(120 s settle \+ 60 s sensing\)/);
-  assert.match(r.find((x) => x.sec === 500).reasons.join(), /waiting for sufficient clean PM data/);
-  assert.equal(r.find((x) => x.sec === 560).mist, true);
-  // The self-inflicted PM gap never forced the fan ON.
-  assert.ok(r.every((x) => x.fan === false));
-  // With PM clean all along, the lockout alone ends at 300 + 180 = 480 s.
+  const at = (sec) => r.find((x) => x.sec === sec);
+  assert.equal(at(0).mist, true);
+  assert.equal(at(170).mist, true);
+  assert.equal(at(180).mist, false);
+  assert.match(at(180).reasons.join(), /maximum 180 s reached; mist-free PM sensing window follows/);
+  // Blind window: mist ON 0-180 s and settle 120 + sensing 60 s after it (until 360 s).
+  for (const sec of [100, 250, 350]) assert.match(at(sec).reasons.join(), /^PM unmeasured \(mist\)/);
+  // After 360 s the normal missing-data rules apply again: fresh device -> warming up, device fan held.
+  assert.match(at(360).reasons.join(), /service warming up/);
+  assert.match(at(550).reasons.join(), /service warming up/);
+  assert.equal(at(550).mist, false);
+  assert.equal(at(560).mist, true); // PM clean again
+  assert.ok(r.every((x) => x.fan === false)); // the self-inflicted PM gap never forced the fan ON
+  // With PM clean all along, the 180 s settle + sensing lockout alone ends at 180 + 180 = 360 s.
   const lockout = run(Array.from({ length: 60 }, (_, k) => [k * 10, clearPm(), humid(k * 10, 30)]));
-  assert.deepEqual([lockout.find((x) => x.sec === 470).mist, lockout.find((x) => x.sec === 480).mist], [false, true]);
+  assert.deepEqual([lockout.find((x) => x.sec === 350).mist, lockout.find((x) => x.sec === 360).mist], [false, true]);
+  assert.match(lockout.find((x) => x.sec === 300).reasons.join(), /mist-free PM sensing window \(120 s settle \+ 60 s sensing\)/);
+});
+
+test('F1: mist starts only if every PM parameter is CLEAR, at or below warn, and not rising', () => {
+  const dry = (pm) => run([[0, pm, humid(0, 30)]])[0];
+  assert.equal(dry(clearPm()).mist, true);
+  // CLEAR but above warn (25 < 28 < 35).
+  assert.equal(dry({ ...clearPm(), pm25: out('pm25', 'CLEAR', { current: 28 }) }).mist, false);
+  assert.equal(dry({ ...clearPm(), pm25: out('pm25', 'CLEAR', { current: 25 }) }).mist, true); // at warn is ok
+  // Rising toward the threshold: 20 + 3 * 5 = 35 >= 31.5.
+  assert.equal(dry({ ...clearPm(), pm25: out('pm25', 'CLEAR', { current: 20, slope: 3 }) }).mist, false);
+  // Slight rise that stays far below (10 + 0.1 * 5 = 10.5): not rising.
+  assert.equal(dry({ ...clearPm(), pm25: out('pm25', 'CLEAR', { current: 10, slope: 0.1 }) }).mist, true);
+  // pm10 must qualify too; a missing PM parameter blocks mist.
+  assert.equal(dry({ ...clearPm(), pm10: out('pm10', 'CLEAR', { current: 60, action: 100, warn: 50 }) }).mist, false);
+  assert.equal(dry({ pm25: out('pm25', 'CLEAR') }).mist, false);
+  const reason = dry({ ...clearPm(), pm25: out('pm25', 'CLEAR', { current: 28 }) }).reasons.join();
+  assert.match(reason, /PM not known clean/);
 });
 
 test('humid air: no mist at RH >= rh_high; RH between rh_low and rh_high never starts it', () => {
@@ -140,16 +212,16 @@ test('humid air: no mist at RH >= rh_high; RH between rh_low and rh_high never s
 });
 
 test('missing or stale humidity: no mist', () => {
-  for (const latest of [null, { t_ms: T0, humidity: null }, { t_ms: T0 - 61 * S, humidity: 30 }, { humidity: 30 }]) {
+  for (const latest of [{ t_ms: T0, humidity: null }, { t_ms: T0 - 61 * S, humidity: 30 }, null]) {
     assert.equal(run([[0, clearPm(), latest]])[0].mist, false);
   }
   assert.equal(run([[0, clearPm(), { t_ms: T0 - 60 * S, humidity: 30 }]])[0].mist, true); // 60 s old is fresh
-  const r = run([[0, clearPm(), humid(0, 30)], [10, clearPm(), null]]);
+  const r = run([[0, clearPm(), humid(0, 30)], [10, clearPm(), { t_ms: T0 + 10 * S, humidity: null }]]);
   assert.deepEqual(r.map((x) => x.mist), [true, false]);
 });
 
-test('mist never runs with PM purification active or PM not known clean', () => {
-  const approaching = { pm25: out('pm25', 'APPROACHING', { current: 28, slope: 2, eta: 200 }), pm10: out('pm10', 'CLEAR', { action: 100 }) };
+test('mist never runs with PM purification active', () => {
+  const approaching = { pm25: out('pm25', 'APPROACHING', { current: 28, slope: 2, eta: 200 }), pm10: out('pm10', 'CLEAR', { action: 100, warn: 50 }) };
   assert.equal(run([[0, approaching, humid(0, 30)]])[0].mist, false);
   const r = run([[0, clearPm(), humid(0, 30)], [10, approaching, humid(10, 30)]]);
   assert.deepEqual(r.map((x) => x.mist), [true, false]);
@@ -183,18 +255,6 @@ test('profile file: every decision setting is a PLACEHOLDER and resolves to the 
   assert.equal(resolveDecisionConfig(doc, 'office').rh_low, 40);
   assert.throws(() => resolveDecisionConfig(doc, 'hospital'), /unknown environment profile/);
 });
-
-// --- Real pipeline: RTDB events -> cleanSamples -> tpf -> decide ---
-
-function pipeline(events, nowSec) {
-  const { samples } = cleanSamples(events);
-  const now = T0 + nowSec * S;
-  const outputs = {};
-  for (const [parameter, thresholds] of [['pm25', PM], ['pm10', { warn: 50, action: 100 }]]) {
-    outputs[parameter] = tpf.evaluateParameter({ parameter, samples: toTpfSamples(samples, parameter), now, thresholds });
-  }
-  return { outputs, latest: samples.at(-1) };
-}
 
 test('pipeline: mist-inflated PM is excluded and never triggers the fan (control: unflagged does)', () => {
   // 20 min at 5 s; PM 10 clean. Mist ON from 600 s to 720 s with PM reading 250 (mist droplets).

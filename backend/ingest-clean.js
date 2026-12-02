@@ -4,7 +4,8 @@
 // Input events are what a reader observed in RTDB: { received_at_ms, sensors, state }
 // (docs/development/PURA_AIR_RTDB_CONTRACT.md §1). Rules (contract §4):
 //  - Time is received_at_ms (receipt clock). Device timestamp / last_updated / lastSeen are never used.
-//  - One sample per sensors.counter value: a repeated counter is the same upload (first receipt wins).
+//  - One sample per sensors.counter value: a repeated counter is the same upload. Reading values keep
+//    the first receipt; state-derived fields (mist flags, device_*) take the newest state of that upload.
 //  - Reboot = counter decrease. Also, as in the app, a first-seen counter <= 8 (<= 40 s of 5 s uploads)
 //    is treated as a reboot back-dated by (counter - 1) * 5 s, so a recording that starts right
 //    after boot does not read warm-up zeros as clean air.
@@ -13,6 +14,8 @@
 //  - Out-of-contract range or wrong type -> null. Values are never clamped or zero-filled.
 //  - Flags: mist_active (state.mist === true); pm_contaminated (mist_active, or within settle_s after
 //    mist turned off); reboot_warmup (within pm_warmup_s of a reboot).
+//  - Device beliefs copied for the policy and the shadow comparison (P2, additive): device_fan /
+//    device_mist (state.fan / state.mist when boolean, else null) and device_mode (ECO/POWER/SMART or null).
 
 const DEFAULTS = Object.freeze({
   pm_warmup_s: 40,
@@ -71,7 +74,13 @@ function cleanSamples(events, options = {}) {
   for (const { e } of ordered) {
     const counter = isObject(e.sensors) ? e.sensors.counter : undefined;
     if (!Number.isInteger(counter) || counter < 1) { stats.dropped_no_counter += 1; continue; }
-    if (counter === lastCounter) { stats.duplicate_counter += 1; continue; }
+    if (counter === lastCounter) {
+      // Same upload seen again (ESP1 writes sensors, then state). Reading values keep the first receipt;
+      // state-derived fields follow the newest state of this upload, so mist/fan beliefs do not lag.
+      stats.duplicate_counter += 1;
+      if (isObject(e.state)) applyState(samples[samples.length - 1], e.state, e.received_at_ms);
+      continue;
+    }
     const t = e.received_at_ms;
     let reboot = false;
     if (lastCounter === null) {
@@ -100,13 +109,21 @@ function cleanSamples(events, options = {}) {
       sample[field] = value;
     }
 
-    const mistActive = isObject(e.state) && e.state.mist === true;
-    if (mistWasActive && !mistActive) mistOffAt = t;
+    sample.reboot_warmup = rebootWarmup;
+    applyState(sample, isObject(e.state) ? e.state : {}, t);
+    samples.push(sample);
+  }
+
+  // State-derived fields of a sample: mist flags and the device's beliefs.
+  function applyState(sample, st, receivedAt) {
+    const mistActive = st.mist === true;
+    if (mistWasActive && !mistActive) mistOffAt = receivedAt;
     mistWasActive = mistActive;
     sample.mist_active = mistActive;
-    sample.pm_contaminated = mistActive || (mistOffAt !== null && t - mistOffAt <= cfg.settle_s * 1000);
-    sample.reboot_warmup = rebootWarmup;
-    samples.push(sample);
+    sample.device_fan = typeof st.fan === 'boolean' ? st.fan : null;
+    sample.device_mist = typeof st.mist === 'boolean' ? st.mist : null;
+    sample.device_mode = ['ECO', 'POWER', 'SMART'].includes(st.mode) ? st.mode : null;
+    sample.pm_contaminated = mistActive || (mistOffAt !== null && sample.t_ms - mistOffAt <= cfg.settle_s * 1000);
   }
   stats.samples = samples.length;
   return { samples, stats };

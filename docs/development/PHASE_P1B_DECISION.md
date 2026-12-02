@@ -87,6 +87,21 @@ output is the contract §5 `forecast` shape. It is **not written anywhere**; P2 
 | F4 | Mist restarts only after PM is known CLEAR, not merely after the 180 s lockout, because TPF needs about 200 s of clean samples to refill | Mist duty ≈ 42 % in synthetic dry air (125 of 300 min). The lockout alone governs only when PM data stays sufficient |
 | F5 | Settle time | `settle_s` (120) must cover the real droplet settle time; the synthetic model uses 90 s. It has not been measured on the unit (contract §4.5) |
 
+### Owner decisions (2 Dec 2026, implemented in P2, `POLICY_VERSION = "p2-decision-1"`)
+
+These supersede the F1/F3 handling above. The §3 description and the §6 numbers are the P1b
+originals; P2 numbers are in `PHASE_P2_SHADOW_SERVICE.md`.
+
+| # | Decision | Implementation |
+| --- | --- | --- |
+| F1 | Mist may **start** only if every PM parameter (pm25, pm10) is CLEAR, current ≤ warn, and not rising (slope ≤ 0 or the F2 test). `mist_max_on_s` PLACEHOLDER **180**. After mist + `settle_s` + `pm_sense_s`, the normal missing-data rules apply again. While blind, reason **"PM unmeasured (mist)"** | `decide()`: the start check needs `threshold_warn` from TPF. The blind window is the policy's own mist ON or < `settle_s + pm_sense_s` after it, or < `pm_sense_s` after the last `pm_contaminated` sample (mist from any source). **`pm_refill_s` removed** |
+| F2 | Keep the relaxed release as the default; `release_strict_slope` stays opt-in | Unchanged (`notRising()` is now shared by release and mist start) |
+| F3 | Split the fail-safe. **Device data stale** (no new `sensors.counter` for more than 120 s, on receipt time) → fan ON, mist OFF, reason "device data stale". **Fresh device, insufficient history** → hold the device's `state.fan`, mist OFF, reason "service warming up". A cold start with fresh device data never forces the fan ON | `device_stale_s` (PLACEHOLDER 120) **replaces `pm_insufficient_hold_s`**. Staleness = latest clean sample's receipt time (`t_ms`, the first receipt of the newest counter). Both rules bypass min ON/OFF times. `ingest-clean.js` now carries `device_fan` / `device_mist` / `device_mode` (state of the same upload) |
+
+Tests updated in `test/decision.test.js`:
+- **Removed:** the old "insufficient → fan ON after 120 s" test, and the 300 s dry-air test, which was rewritten for 180 s.
+- **Added:** stale fail-safe (120 s fresh, 121 s stale, no data stale, min OFF overridden, running mist stopped); warming-up hold (device fan ON/OFF/unknown); cold start never forces the fan (hand-built and real pipeline); F1 mist-start conditions (above warn, rising, slight rise, pm10, missing parameter).
+
 ## 5. Test results (exact)
 
 | Command | Before (HEAD `cc48e5d`) | After |

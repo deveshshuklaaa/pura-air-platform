@@ -116,3 +116,19 @@ test('tpf.js excludes pm_contaminated / reboot_warmup PM samples; non-PM unaffec
   const co2 = tpf.evaluateParameter({ parameter: 'co2', samples: toTpfSamples(samples, 'co2'), now, thresholds: { warn: 1000, action: 1400 } });
   assert.equal(co2.samples_used, 30);
 });
+
+test('same upload seen twice: values keep the first receipt; state-derived fields take the newest state', () => {
+  // ESP1 writes sensors, then state, for one upload (contract §1): the reader sees counter 50 twice.
+  const first = { received_at_ms: T0, sensors: { counter: 50, pm25: 12 }, state: null };
+  const second = { received_at_ms: T0 + 200, sensors: { counter: 50, pm25: 99 }, state: { mist: true, fan: true, mode: 'POWER' } };
+  const { samples, stats } = cleanSamples([first, second]);
+  assert.equal(samples.length, 1);
+  assert.equal(stats.duplicate_counter, 1);
+  assert.equal(samples[0].t_ms, T0);
+  assert.equal(samples[0].pm25, 12);
+  assert.deepEqual([samples[0].mist_active, samples[0].pm_contaminated, samples[0].device_fan, samples[0].device_mist, samples[0].device_mode],
+    [true, true, true, true, 'POWER']);
+  // Without a state at all the beliefs are unknown (null), never false.
+  const bare = cleanSamples([first]).samples[0];
+  assert.deepEqual([bare.device_fan, bare.device_mist, bare.device_mode, bare.mist_active], [null, null, null, false]);
+});

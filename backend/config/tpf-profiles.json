@@ -46,15 +46,14 @@
       "release_hold_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "calm (below action - margin and not rising, see release_strict_slope) must hold this long before fan OFF" },
       "min_on_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "minimum fan ON time" },
       "min_off_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "minimum fan OFF time" },
-      "pm_insufficient_hold_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "keep the previous fan state this long when PM data is insufficient, then fan ON" },
+      "device_stale_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "no new sensors.counter for longer than this (receipt time) = device data stale: fan ON, mist OFF (F3)" },
       "release_strict_slope": { "value": false, "status": "PLACEHOLDER", "meaning": "true = release only with slope <= 0 (literal P1b brief); false also accepts a slight rise that stays below action - margin over release_hold_s" },
       "mq135_drives_fan": { "value": false, "status": "PLACEHOLDER", "meaning": "MQ135 (experimental, uncalibrated) may switch the fan" },
       "rh_low": { "value": 40, "status": "PLACEHOLDER", "meaning": "%RH below which mist may start" },
       "rh_high": { "value": 60, "status": "PLACEHOLDER", "meaning": "%RH at or above which mist is never on" },
-      "mist_max_on_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "longest continuous mist run" },
+      "mist_max_on_s": { "value": 180, "status": "PLACEHOLDER", "meaning": "longest continuous mist run (F1: 180 s)" },
       "settle_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "mist settle time; PM is contaminated this long after mist OFF (contract 4.5, not measured)" },
-      "pm_sense_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "mist-free PM sensing time after settling, before mist may run again" },
-      "pm_refill_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "after settling, time for TPF to refill clean PM samples; PM INSUFFICIENT_DATA within settle_s + pm_refill_s of a mist run does not start the fail-safe timer" },
+      "pm_sense_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "mist-free PM sensing time after settling; PM is reported unmeasured (mist) until mist + settle_s + pm_sense_s" },
       "humidity_max_age_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "humidity older than this counts as missing (no mist)" }
     }
   }
