@@ -1,16 +1,21 @@
 'use strict';
-// Phase P2 prediction service, SHADOW MODE.
+// PURA AIR prediction service (P2 shadow, P2b go-live).
 //
 // Reads devices/<id>/sensors and devices/<id>/state (read-only listeners), records every received event
-// to backend/recordings (gitignored), evaluates ingest-clean -> tpf -> decision every 5 s, and publishes
-// the result ONLY to devices/<id>/forecast_shadow. The device never reads forecast_shadow, so nothing
-// here can switch a relay (contract §5: only `forecast` drives SMART mode).
+// to backend/recordings (gitignored), evaluates ingest-clean -> tpf -> decision every 5 s and publishes a
+// compact payload:
+//   --shadow  devices/<id>/forecast_shadow only. The device never reads it: nothing can switch a relay.
+//   --live    devices/<id>/forecast AND devices/<id>/forecast_shadow. In SMART mode the flashed ESP1
+//             switches the real fan/mist relays from forecast/fan and forecast/mist (contract §2, §5).
 //
 // Safety:
-// - ALLOWED_WRITE_PATHS is the single list of writable paths; writeGuarded() throws for anything else.
-//   There is no code path that writes the live forecast node; live mode is P3 and a separate change.
-// - Refuses to start without --device <id> and --i-approve-shadow-write (exit 2, Firebase never loaded).
+// - WRITE_PATHS_BY_MODE is the single allow-list; writeGuarded() throws for any path not allowed in the
+//   active mode. The live forecast node appears only in the `live` entry, behind --live and
+//   --i-approve-live-forecast. Mist is refused in live mode unless --i-approve-live-mist.
+// - Refuses to start (exit 2, Firebase never loaded) without --device, a mode and its approval flags.
 // - Never logs credentials, the database URL or payloads. Status lines carry state words only.
+// - Without dev1's ESP1 staleness patch (contract §7) a crashed live service leaves the relays in their
+//   last state; the shutdown write sets fan:false, mist:false on every active path.
 const fs = require('node:fs');
 const path = require('node:path');
 const { cleanSamples, toTpfSamples } = require('./ingest-clean');
@@ -19,28 +24,41 @@ const decision = require('./decision');
 const { calculateAqi } = require('./aqi');
 const { buildForecast } = require('./forecast.js');
 
-const ALLOWED_WRITE_PATHS = Object.freeze(['devices/<id>/forecast_shadow']);
-const APPROVAL_FLAG = '--i-approve-shadow-write';
+const WRITE_PATHS_BY_MODE = Object.freeze({
+  shadow: Object.freeze(['devices/<id>/forecast_shadow']),
+  live: Object.freeze(['devices/<id>/forecast', 'devices/<id>/forecast_shadow']), // guarded live branch
+});
+const MODES = Object.keys(WRITE_PATHS_BY_MODE);
+const FLAGS = Object.freeze({
+  shadowWrite: '--i-approve-shadow-write',
+  liveForecast: '--i-approve-live-forecast',
+  liveMist: '--i-approve-live-mist',
+});
 const RECORDINGS_DIR = path.resolve(__dirname, 'recordings');
 const PROFILES_FILE = path.resolve(__dirname, 'config', 'tpf-profiles.json');
 const DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const EVALUATE_EVERY_MS = 5000;
-const REFRESH_MS = 30000;
+// Contract §7: forecast.calculated_at must be refreshed at least every 30 s. With a 5 s evaluation tick a
+// 25 s refresh keeps every interval within 25-30 s.
+const REFRESH_MS = 25000;
 const STATUS_EVERY_MS = 30000;
 const HISTORY_MS = 30 * 60 * 1000;
 const FORECAST_POINTS = 60; // as durable-telemetry.js feeds buildForecast
 const TPF_PARAMETERS = ['pm25', 'pm10', 'co2'];
+const MAX_PAYLOAD_BYTES = 700;
+const STATUS_CODES = Object.freeze({ CLEAR: 'CLEAR', APPROACHING: 'APPROACHING', EXCEEDED: 'EXCEEDED', INSUFFICIENT_DATA: 'NO_DATA' });
 
-function shadowPath(deviceId) {
-  if (!DEVICE_ID.test(deviceId || '')) throw new Error('invalid device id');
-  return ALLOWED_WRITE_PATHS[0].replace('<id>', deviceId);
+function allowedWritePaths(mode, deviceId) {
+  if (!MODES.includes(mode)) throw new Error('write refused: unknown mode');
+  if (!DEVICE_ID.test(deviceId || '')) throw new Error('write refused: invalid device id');
+  return WRITE_PATHS_BY_MODE[mode].map((p) => p.replace('<id>', deviceId));
 }
 
-// The only write entry point. Throws (before any I/O) for any path not in ALLOWED_WRITE_PATHS.
-function writeGuarded(rtdb, deviceId, targetPath, value) {
-  if (!DEVICE_ID.test(deviceId || '')) throw new Error('write refused: invalid device id');
-  const allowed = ALLOWED_WRITE_PATHS.map((p) => p.replace('<id>', deviceId));
-  if (!allowed.includes(targetPath)) throw new Error(`write refused: ${targetPath} is not in ALLOWED_WRITE_PATHS`);
+// The only write entry point. Throws (before any I/O) for any path not allowed in `mode`.
+function writeGuarded(rtdb, deviceId, mode, targetPath, value) {
+  if (!allowedWritePaths(mode, deviceId).includes(targetPath)) {
+    throw new Error(`write refused: ${targetPath} is not allowed in ${mode} mode`);
+  }
   return rtdb.set(targetPath, value);
 }
 
@@ -106,12 +124,40 @@ function aqiForecast(samples, now) {
   return { aqi_10min: f ? f.aqi_10min : null, aqi_30min: f ? f.aqi_30min : null };
 }
 
+// Up to three short alert codes.
+function alertCodes(d, outputs) {
+  const codes = [];
+  if (d.reason === 'device data stale') codes.push('DEVICE_STALE');
+  if (['pm25', 'pm10'].some((p) => outputs[p] && outputs[p].status === 'EXCEEDED')) codes.push('PM_EXCEEDED');
+  if (d.alerts.some((a) => a.type === 'ventilate')) codes.push('CO2_VENTILATE');
+  return codes.slice(0, 3);
+}
+
+// The compact payload written to forecast / forecast_shadow (P2b). Detail stays in the compare log.
+function compactPayload(d, outputs, aqi, t) {
+  return {
+    fan: d.fan === true,
+    mist: d.mist === true,
+    aqi_10min: aqi.aqi_10min,
+    aqi_30min: aqi.aqi_30min,
+    calculated_at: t,
+    tpf: Object.fromEntries(TPF_PARAMETERS.map((p) => {
+      const o = outputs[p];
+      const s = STATUS_CODES[o.status] || 'NO_DATA';
+      return [p, { s, eta: s === 'APPROACHING' && Number.isFinite(o.eta_s) ? Math.round(o.eta_s) : null }];
+    })),
+    alerts: alertCodes(d, outputs),
+    reason: d.reason,
+    v: decision.POLICY_VERSION,
+  };
+}
+
 function createService(options) {
   const {
-    deviceId, rtdb, now = Date.now, recordingsDir = RECORDINGS_DIR, profilesDoc,
+    deviceId, rtdb, mode = 'shadow', now = Date.now, recordingsDir = RECORDINGS_DIR, profilesDoc,
     profileName = null, log = (line) => console.log(line),
   } = options;
-  const target = shadowPath(deviceId);
+  const targets = allowedWritePaths(mode, deviceId);
   const profile = profileName || profilesDoc.default_profile;
   const thresholds = Object.fromEntries(TPF_PARAMETERS.map((p) => [p, tpf.resolveThresholds(profilesDoc, profile, p)]));
   const decisionCfg = decision.resolveDecisionConfig(profilesDoc, profile);
@@ -127,10 +173,19 @@ function createService(options) {
   let lastDecision = null;
   let unsubscribers = [];
   const timers = [];
+  // Freshness baseline (P2b): the first sensors snapshot after attaching is a baseline only.
+  const link = { attachedAt: null, baseline: undefined, updateSeenAt: null };
 
   function record(kind, value) {
     const t = now();
-    if (kind === 'sensors') latest.sensors = value; else latest.state = value;
+    if (kind === 'sensors') {
+      latest.sensors = value;
+      const counter = value && Number.isInteger(value.counter) ? value.counter : null;
+      if (link.baseline === undefined) link.baseline = counter;
+      else if (link.updateSeenAt === null && counter !== null && counter !== link.baseline) link.updateSeenAt = t;
+    } else {
+      latest.state = value;
+    }
     const event = { received_at_ms: t, kind, sensors: latest.sensors, state: latest.state };
     fs.mkdirSync(recordingsDir, { recursive: true });
     fs.appendFileSync(recordingFile(recordingsDir, deviceId, t), `${JSON.stringify(event)}\n`);
@@ -146,49 +201,50 @@ function createService(options) {
     for (const p of TPF_PARAMETERS) {
       outputs[p] = tpf.evaluateParameter({ parameter: p, samples: toTpfSamples(samples, p), now: t, thresholds: thresholds[p], source: 'server' });
     }
-    const d = decision.decide(outputs, latestClean, policyState, t, decisionCfg);
+    const deviceFan = latest.state && typeof latest.state.fan === 'boolean' ? latest.state.fan : null;
+    const d = decision.decide(outputs, latestClean, policyState, t, decisionCfg, {
+      update_seen: link.updateSeenAt !== null, attached_at_ms: link.attachedAt, device_fan: deviceFan,
+    });
     policyState = d.nextPolicyState;
-    const payload = {
-      fan: d.fan === true,
-      mist: d.mist === true,
-      ...aqiForecast(samples, t),
-      calculated_at: t,
-      tpf: Object.fromEntries(TPF_PARAMETERS.map((p) => [p, { status: outputs[p].status, eta_s: outputs[p].eta_s, confidence: outputs[p].confidence }])),
-      reasons: d.reasons,
-      alerts: d.alerts,
-      policy_version: decision.POLICY_VERSION,
-      profile,
-      source: 'shadow',
-    };
-    return { t, payload, latestClean, samples };
+    const payload = compactPayload(d, outputs, aqiForecast(samples, t), t);
+    return { t, payload, d, outputs, latestClean };
   }
 
-  const signature = (p) => JSON.stringify([p.fan, p.mist, p.alerts.map((a) => [a.type, a.parameter, a.status])]);
+  const signature = (p) => JSON.stringify([p.fan, p.mist, p.alerts]);
 
-  function publish(payload, t, force = false) {
+  function writeAll(payload) {
+    return Promise.all(targets.map((p) => Promise.resolve().then(() => writeGuarded(rtdb, deviceId, mode, p, payload))));
+  }
+
+  function publish(payload, t) {
     const sig = signature(payload);
-    const due = force || !lastWritten || t - lastWritten.at >= REFRESH_MS || sig !== lastWritten.signature;
+    const due = !lastWritten || t - lastWritten.at >= REFRESH_MS || sig !== lastWritten.signature;
     if (!due || writeInFlight) return null;
     lastWriteResult = 'pending';
-    writeInFlight = Promise.resolve()
-      .then(() => writeGuarded(rtdb, deviceId, target, payload))
+    writeInFlight = writeAll(payload)
       .then(() => { lastWritten = { at: t, signature: sig }; lastWriteResult = 'ok'; })
       .catch((error) => { lastWriteResult = `fail(${error && error.code ? error.code : 'error'})`; })
       .finally(() => { writeInFlight = null; });
     return writeInFlight;
   }
 
-  // One evaluation: decide, persist policy state, append a comparison line, publish if due.
+  // One evaluation: decide, persist policy state, append a detailed comparison line, publish if due.
   function tick() {
-    const { t, payload, latestClean } = evaluate();
+    const { t, payload, d, outputs, latestClean } = evaluate();
     lastDecision = { t, fan: payload.fan, mist: payload.mist, latestClean };
     fs.mkdirSync(recordingsDir, { recursive: true });
     writeFileAtomic(policyFile, JSON.stringify(policyState));
     const c = latestClean || {};
     fs.appendFileSync(compareFile, `${JSON.stringify({
-      t, shadow_fan: payload.fan, shadow_mist: payload.mist,
+      t, mode, shadow_fan: payload.fan, shadow_mist: payload.mist, reason: d.reason,
       device_mode: c.device_mode ?? null, device_fan: c.device_fan ?? null, device_mist: c.device_mist ?? null,
-      pm25: c.pm25 ?? null, co2: c.co2 ?? null, humidity: c.humidity ?? null, reasons: payload.reasons,
+      device_update_seen: link.updateSeenAt !== null,
+      pm25: c.pm25 ?? null, co2: c.co2 ?? null, humidity: c.humidity ?? null,
+      tpf: Object.fromEntries(TPF_PARAMETERS.map((p) => [p, {
+        status: outputs[p].status, eta_s: outputs[p].eta_s, confidence: outputs[p].confidence,
+        current: outputs[p].current, samples_used: outputs[p].samples_used,
+      }])),
+      alerts: d.alerts, reasons: d.reasons,
     })}\n`);
     return publish(payload, t);
   }
@@ -196,8 +252,10 @@ function createService(options) {
   function statusLine() {
     const t = now();
     const c = lastDecision && lastDecision.latestClean;
-    const fresh = c && t - c.t_ms <= decisionCfg.device_stale_s * 1000;
-    const line = `status device=${c ? (fresh ? 'fresh' : 'stale') : 'no-data'} last_counter=${c ? c.counter : '-'} `
+    let device = 'no-data';
+    if (link.updateSeenAt === null) device = t - link.attachedAt > decisionCfg.device_stale_s * 1000 ? 'stale' : 'waiting';
+    else if (c) device = t - c.t_ms <= decisionCfg.device_stale_s * 1000 ? 'fresh' : 'stale';
+    const line = `status mode=${mode} device=${device} last_counter=${c ? c.counter : '-'} `
       + `fan=${lastDecision ? (lastDecision.fan ? 'ON' : 'OFF') : '-'} mist=${lastDecision ? (lastDecision.mist ? 'ON' : 'OFF') : '-'} `
       + `write=${lastWriteResult}`;
     log(line);
@@ -211,9 +269,13 @@ function createService(options) {
     const last = history[history.length - 1];
     if (last) latest = { sensors: last.sensors ?? null, state: last.state ?? null };
     policyState = loadPolicyState(policyFile);
-    log(`shadow service starting device=${deviceId} profile=${profile} warm_start_events=${history.length}`
-      + `${warm.skipped ? ` skipped_lines=${warm.skipped}` : ''} target=forecast_shadow`);
+    log(`prediction service starting mode=${mode} device=${deviceId} profile=${profile} mist_enabled=${decisionCfg.mist_enabled} `
+      + `warm_start_events=${history.length}${warm.skipped ? ` skipped_lines=${warm.skipped}` : ''} `
+      + `targets=${targets.map((p) => p.split('/').pop()).join(',')}`);
     const onError = (error) => log(`listener_error ${error && error.code ? error.code : 'error'}`);
+    link.attachedAt = t;
+    link.baseline = undefined;
+    link.updateSeenAt = null;
     unsubscribers = [
       rtdb.onValue(`devices/${deviceId}/sensors`, (v) => record('sensors', v), onError),
       rtdb.onValue(`devices/${deviceId}/state`, (v) => record('state', v), onError),
@@ -224,7 +286,7 @@ function createService(options) {
     }
   }
 
-  // Stop listeners and timers, write a final fan/mist OFF shadow record, flush state.
+  // Stop listeners and timers, write a final fan/mist OFF record to every active path, flush state.
   async function stop() {
     for (const id of timers) clearInterval(id);
     timers.length = 0;
@@ -234,19 +296,16 @@ function createService(options) {
     const t = now();
     writeFileAtomic(policyFile, JSON.stringify(policyState));
     try {
-      await writeGuarded(rtdb, deviceId, target, {
-        fan: false, mist: false, calculated_at: t, reasons: ['service stopping'],
-        policy_version: decision.POLICY_VERSION, profile, source: 'shadow',
-      });
+      await writeAll({ fan: false, mist: false, calculated_at: t, alerts: [], reason: 'service stopping', v: decision.POLICY_VERSION });
       lastWriteResult = 'ok';
     } catch (error) {
       lastWriteResult = `fail(${error && error.code ? error.code : 'error'})`;
     }
-    log(`shadow service stopped write=${lastWriteResult}`);
+    log(`prediction service stopped mode=${mode} write=${lastWriteResult}`);
   }
 
   return {
-    start, stop, tick, statusLine, evaluate,
+    start, stop, tick, statusLine, evaluate, targets,
     get history() { return history; },
     get policyState() { return policyState; },
     get lastWriteResult() { return lastWriteResult; },
@@ -256,20 +315,27 @@ function createService(options) {
 // --- CLI ---
 
 const USAGE = [
-  `usage: node prediction-service.js --device <id> ${APPROVAL_FLAG} [--profile home|classroom|office]`,
+  'usage: node prediction-service.js --device <id> --shadow --i-approve-shadow-write [--profile <name>]',
+  '       node prediction-service.js --device <id> --live --i-approve-shadow-write --i-approve-live-forecast',
+  '                                   [--i-approve-live-mist] [--profile <name>]',
   '',
-  'SHADOW MODE: reads devices/<id>/sensors and devices/<id>/state, writes ONLY devices/<id>/forecast_shadow.',
+  '--shadow writes ONLY devices/<id>/forecast_shadow. --live writes devices/<id>/forecast (drives the relays',
+  'in SMART mode) and devices/<id>/forecast_shadow. Live mode with mist_enabled=true also needs --i-approve-live-mist.',
   'Credentials as for firebase.js (FIREBASE_SERVICE_ACCOUNT_PATH / FIREBASE_SERVICE_ACCOUNT_JSON,',
   'FIREBASE_DATABASE_URL); if no credential variable is set, backend/serviceAccountKey.json is used when present.',
   'Recordings, comparison log and policy state go to backend/recordings/ (gitignored).',
 ].join('\n');
 
 function parseArgs(argv) {
-  const args = { device: null, approved: false, profile: null, help: false };
+  const args = { device: null, shadow: false, live: false, approveShadow: false, approveLive: false, approveLiveMist: false, profile: null, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--device') args.device = argv[++i];
-    else if (flag === APPROVAL_FLAG) args.approved = true;
+    else if (flag === '--shadow') args.shadow = true;
+    else if (flag === '--live') args.live = true;
+    else if (flag === FLAGS.shadowWrite) args.approveShadow = true;
+    else if (flag === FLAGS.liveForecast) args.approveLive = true;
+    else if (flag === FLAGS.liveMist) args.approveLiveMist = true;
     else if (flag === '--profile') args.profile = argv[++i];
     else if (flag === '--help' || flag === '-h') args.help = true;
     else throw new Error(`unknown argument: ${flag}`);
@@ -277,23 +343,30 @@ function parseArgs(argv) {
   return args;
 }
 
+// Returns { mode, profile } or { refuse: <message> }. Pure: no Firebase, no I/O besides the profile doc passed in.
+function checkStart(args, profilesDoc) {
+  if (!args.device || !DEVICE_ID.test(args.device)) return { refuse: '--device <id> is required (letters, digits, _ or -)' };
+  if (args.shadow === args.live) return { refuse: 'choose exactly one of --shadow or --live' };
+  if (!args.approveShadow) return { refuse: `pass ${FLAGS.shadowWrite} to confirm writes to devices/<id>/forecast_shadow` };
+  if (args.profile && !(profilesDoc.profiles || {})[args.profile]) return { refuse: 'unknown --profile' };
+  const profile = args.profile || profilesDoc.default_profile;
+  if (args.live) {
+    if (!args.approveLive) return { refuse: `--live drives the real relays in SMART mode: pass ${FLAGS.liveForecast}` };
+    const cfg = decision.resolveDecisionConfig(profilesDoc, profile);
+    if (cfg.mist_enabled && !args.approveLiveMist) return { refuse: `mist_enabled is true in profile ${profile}: pass ${FLAGS.liveMist} or disable mist` };
+  } else if (args.approveLive || args.approveLiveMist) {
+    return { refuse: 'live approval flags are only valid with --live' };
+  }
+  return { mode: args.live ? 'live' : 'shadow', profile };
+}
+
 function main(argv = process.argv.slice(2)) {
   let args;
   try { args = parseArgs(argv); } catch (error) { console.error(`${error.message}\n\n${USAGE}`); return 2; }
   if (args.help) { console.log(USAGE); return 0; }
-  if (!args.device || !DEVICE_ID.test(args.device)) {
-    console.error(`refusing to start: --device <id> is required (letters, digits, _ or -).\n\n${USAGE}`);
-    return 2;
-  }
-  if (!args.approved) {
-    console.error(`refusing to start: pass ${APPROVAL_FLAG} to confirm writes to devices/<id>/forecast_shadow.\n\n${USAGE}`);
-    return 2;
-  }
   const profilesDoc = JSON.parse(fs.readFileSync(PROFILES_FILE, 'utf8'));
-  if (args.profile && !(profilesDoc.profiles || {})[args.profile]) {
-    console.error(`refusing to start: unknown --profile.\n\n${USAGE}`);
-    return 2;
-  }
+  const gate = checkStart(args, profilesDoc);
+  if (gate.refuse) { console.error(`refusing to start: ${gate.refuse}.\n\n${USAGE}`); return 2; }
   const defaultKey = path.join(__dirname, 'serviceAccountKey.json');
   if (!process.env.FIREBASE_SERVICE_ACCOUNT_PATH && !process.env.FIREBASE_SERVICE_ACCOUNT_JSON && fs.existsSync(defaultKey)) {
     process.env.FIREBASE_SERVICE_ACCOUNT_PATH = defaultKey; // this process only
@@ -307,7 +380,7 @@ function main(argv = process.argv.slice(2)) {
     console.error(`firebase init failed (${error && error.name ? error.name : 'error'}); check credentials and FIREBASE_DATABASE_URL`);
     return 1;
   }
-  const service = createService({ deviceId: args.device, rtdb, profilesDoc, profileName: args.profile });
+  const service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile });
   service.start();
   let stopping = false;
   const shutdown = () => {
@@ -327,7 +400,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  ALLOWED_WRITE_PATHS, APPROVAL_FLAG, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS,
-  shadowPath, writeGuarded, firebaseAdapter, loadRecentEvents, loadPolicyState, aqiForecast,
-  createService, parseArgs, main, recordingFile,
+  WRITE_PATHS_BY_MODE, FLAGS, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS, MAX_PAYLOAD_BYTES, STATUS_CODES,
+  allowedWritePaths, writeGuarded, firebaseAdapter, loadRecentEvents, loadPolicyState, aqiForecast,
+  alertCodes, compactPayload, createService, parseArgs, checkStart, main, recordingFile,
 };

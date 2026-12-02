@@ -1,13 +1,19 @@
 'use strict';
-// Fan/mist decision policy on top of TPF (P1b, amended in P2 per owner decisions F1-F3).
+// Fan/mist decision policy on top of TPF (P1b, amended in P2 per owner decisions F1-F3, P2b go-live).
 // Pure: state in -> state out, no I/O, no clock.
 //
-// decide(tpf, latestClean, policyState, now, profile) -> { fan, mist, reasons, alerts, nextPolicyState }
+// decide(tpf, latestClean, policyState, now, profile, link)
+//   -> { fan, mist, reason, reasons, alerts, nextPolicyState }
 //   tpf          { pm25, pm10, co2, mq135 } evaluateParameter() outputs (missing entries allowed)
 //   latestClean  newest ingest-clean.js sample (receipt time t_ms, humidity, device_fan, flags), or null
 //   policyState  previous nextPolicyState, or initialPolicyState()
 //   now          epoch ms (receipt clock of the evaluation)
 //   profile      decision settings (resolveDecisionConfig); partial objects are merged over defaults
+//   link         optional service context (P2b freshness baseline): { update_seen, attached_at_ms,
+//                device_fan }. update_seen === false means no sensors.counter change has been received
+//                since the listener attached (the first snapshot is a baseline only): hold the device's
+//                fan, mist OFF, reason "waiting for device update"; after device_stale_s -> stale fail-safe.
+//   reason       one short string for compact payloads; `reasons` keeps the full sentences.
 //
 // The fan/mist booleans have the shape of the SMART-mode `forecast` (contract §5). This module writes
 // nothing; the P2 service publishes them to `forecast_shadow` only.
@@ -33,7 +39,7 @@
 //   Forced OFF after mist_max_on_s.
 const { STATUS, PM_PARAMETERS } = require('./tpf');
 
-const POLICY_VERSION = 'p2-decision-1';
+const POLICY_VERSION = 'p2b-1';
 
 const DEFAULTS = Object.freeze({
   trigger_count: 3,
@@ -44,14 +50,15 @@ const DEFAULTS = Object.freeze({
   device_stale_s: 120,
   mq135_drives_fan: false,
   release_strict_slope: false,
-  rh_low: 40,
+  mist_enabled: false, // P2b owner decision: mist is OFF unless a profile enables it
+  rh_low: 35,
   rh_high: 60,
   mist_max_on_s: 180,
   settle_s: 120,
   pm_sense_s: 60,
   humidity_max_age_s: 60,
 });
-const BOOLEAN_SETTINGS = new Set(['mq135_drives_fan', 'release_strict_slope']);
+const BOOLEAN_SETTINGS = new Set(['mq135_drives_fan', 'release_strict_slope', 'mist_enabled']);
 
 const TRIGGERING = new Set([STATUS.APPROACHING, STATUS.EXCEEDED]);
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -94,7 +101,7 @@ function notRising(o, cfg) {
   return !cfg.release_strict_slope && o.current + o.slope_per_min * (cfg.release_hold_s / 60) < floor;
 }
 
-function decide(tpf, latestClean, policyState, now, profile = {}) {
+function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
   if (!finite(now)) throw new TypeError('now must be a finite epoch-ms number');
   const cfg = validateConfig({ ...DEFAULTS, ...profile });
   const outputs = tpf && typeof tpf === 'object' ? tpf : {};
@@ -122,20 +129,38 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
   let wantReason = prev.fan_reason;
   let failSafe = false; // fan set by a data rule, not by PM: bypasses minimum ON/OFF times
   let mistForcedOff = false;
-  if (deviceStale) {
+  let primary = null; // the short `reason`
+  const waiting = link !== null && typeof link === 'object' && link.update_seen === false;
+  const sinceAttach = waiting && finite(link.attached_at_ms) ? now - link.attached_at_ms : Infinity;
+  if (waiting && sinceAttach <= s(cfg.device_stale_s)) {
+    mistForcedOff = true;
+    st.release_since_ms = null;
+    if (typeof link.device_fan === 'boolean') {
+      wantFan = link.device_fan;
+      wantReason = 'device_hold';
+      failSafe = true;
+    }
+    primary = 'waiting for device update';
+    reasons.push(`waiting for device update (the first snapshot after attaching is a baseline only): holding the device's fan ${typeof link.device_fan === 'boolean' ? (link.device_fan ? 'ON' : 'OFF') : `(unknown; keeping ${prev.fan ? 'ON' : 'OFF'})`}, mist OFF`);
+  } else if (waiting || deviceStale) {
     wantFan = true;
     wantReason = 'device_stale';
     failSafe = true;
     mistForcedOff = true;
     st.release_since_ms = null;
-    reasons.push(`device data stale (no new sensors.counter for more than ${cfg.device_stale_s} s): fan ON, mist OFF (fail-safe)`);
+    primary = 'device data stale';
+    reasons.push(waiting
+      ? `device data stale (no sensors.counter change since the service attached ${Math.round(sinceAttach / 1000)} s ago): fan ON, mist OFF (fail-safe)`
+      : `device data stale (no new sensors.counter for more than ${cfg.device_stale_s} s): fan ON, mist OFF (fail-safe)`);
   } else if (pmInsufficient) {
     st.release_since_ms = null;
     if (mistBlind) {
+      primary = 'PM unmeasured (mist)';
       reasons.push('PM unmeasured (mist): PM samples are excluded while mist is on and for '
         + `${cfg.settle_s} s settle + ${cfg.pm_sense_s} s sensing after it; fan unchanged`);
     } else {
       mistForcedOff = true;
+      primary = 'service warming up';
       const deviceFan = latestClean.device_fan;
       if (typeof deviceFan === 'boolean') {
         wantFan = deviceFan;
@@ -149,8 +174,10 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
     if (st.pm_trigger_count >= cfg.trigger_count) {
       wantFan = true;
       wantReason = 'pm';
+      primary = `fan on: ${triggering[0].parameter} ${triggering[0].status}`;
       reasons.push(`${triggering.map(describe).join(', ')} for ${st.pm_trigger_count} consecutive evaluations: fan ON`);
     } else if (triggering.length) {
+      primary = 'PM trigger pending';
       reasons.push(`${triggering.map(describe).join(', ')} (${st.pm_trigger_count}/${cfg.trigger_count} consecutive): fan not yet ON`);
     }
   } else {
@@ -158,6 +185,7 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
       && o.current < o.threshold_action * (1 - cfg.release_margin_fraction) && notRising(o, cfg));
     if (!calm) {
       st.release_since_ms = null;
+      primary = 'fan on: PM not clear';
       if (triggering.length) reasons.push(`${triggering.map(describe).join(', ')}: fan stays ON`);
       else reasons.push(`PM not yet below action - ${cfg.release_margin_fraction * 100}% with a non-rising trend: fan stays ON`);
     } else {
@@ -165,8 +193,10 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
       const calmFor = now - st.release_since_ms;
       if (calmFor >= s(cfg.release_hold_s)) {
         wantFan = false;
+        primary = 'fan off: PM clear';
         reasons.push(`PM below action - ${cfg.release_margin_fraction * 100}% and not rising for ${Math.round(calmFor / 1000)} s: fan may turn OFF`);
       } else {
+        primary = 'fan on: release hold';
         reasons.push(`PM calm for ${Math.round(calmFor / 1000)} s of ${cfg.release_hold_s} s: fan stays ON`);
       }
     }
@@ -175,9 +205,11 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
     const elapsed = now - prev.fan_changed_ms;
     if (prev.fan && elapsed < s(cfg.min_on_s)) {
       wantFan = true;
+      primary = 'fan on: minimum ON time';
       reasons.push(`minimum ON time: fan stays ON (${Math.round(elapsed / 1000)} s of ${cfg.min_on_s} s)`);
     } else if (!prev.fan && elapsed < s(cfg.min_off_s)) {
       wantFan = false;
+      primary = 'fan off: minimum OFF time';
       reasons.push(`minimum OFF time: fan stays OFF (${Math.round(elapsed / 1000)} s of ${cfg.min_off_s} s)`);
     }
   }
@@ -214,7 +246,9 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
   });
   const purification = st.fan || st.pm_trigger_count > 0;
   let wantMist = false;
-  if (mistForcedOff) {
+  if (!cfg.mist_enabled) {
+    reasons.push('mist disabled');
+  } else if (mistForcedOff) {
     if (prev.mist) reasons.push('mist OFF: data fail-safe');
   } else if (prev.mist) {
     const onFor = now - prev.mist_on_since_ms;
@@ -244,7 +278,12 @@ function decide(tpf, latestClean, policyState, now, profile = {}) {
     if (wantMist) { st.mist_on_since_ms = now; } else { st.mist_on_since_ms = null; st.mist_off_ms = now; }
   }
 
-  return { fan: st.fan === true, mist: st.mist === true, reasons, alerts, nextPolicyState: st };
+  if (primary === null) {
+    if (st.mist) primary = 'mist on: dry air';
+    else if (alerts.length) primary = 'co2: ventilate';
+    else primary = st.fan ? 'fan on' : 'PM clear';
+  }
+  return { fan: st.fan === true, mist: st.mist === true, reason: primary, reasons, alerts, nextPolicyState: st };
 }
 
 module.exports = { POLICY_VERSION, DEFAULTS, resolveDecisionConfig, initialPolicyState, decide, notRising };

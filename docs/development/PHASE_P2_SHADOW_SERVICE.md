@@ -1,4 +1,7 @@
-# PURA AIR Phase P2: prediction service (shadow mode) and P1b policy amendments
+# PURA AIR Phase P2 / P2b: prediction service (shadow mode, then go-live spec)
+
+> Sections 1-5 describe P2 as committed in `2f90276`. **Section 6 (P2b) supersedes** the payload format,
+> write paths, refresh interval, freshness rule, thresholds and CLI described there.
 
 Date: 2 December 2026. Branch `wip/phase-3a-3c`, HEAD `fe2d5bd`. Uncommitted.
 **The service was not started against production in this session.** It is built and tested offline
@@ -131,3 +134,91 @@ The TPF-versus-reactive block is unchanged.
   URL/project match (runbook §2).
 - **The P3 gate** for live `forecast` writes: dev1's OK, the ESP1 staleness patch flashed, a
   reviewed shadow run, owner-confirmed values (runbook §7).
+
+## 6. P2b: go-live spec (2 Dec 2026, uncommitted on top of `2f90276`)
+
+Touched only `backend/` and `docs/development/`. Not touched: `firmware/`, `lib/`, the root `test/`
+(Flutter), rules, production. **Not run against production.**
+
+### 6.1 Changes
+
+| # | Change | Where |
+| --- | --- | --- |
+| 1 | **Freshness baseline.** The first sensors snapshot after attaching is a baseline only. The device is FRESH only after `sensors.counter` changes during this run (a drop counts). Until then: reason "waiting for device update", hold the device's `state.fan`, mist OFF. After 120 s with no change: stale fail-safe (fan ON, mist OFF) | `prediction-service.js` (link baseline); `decision.js` (6th argument `link`); status word `waiting` |
+| 2 | **`mist_enabled`** (profile, OWNER_SET **false**): mist always OFF, reason "mist disabled" | `decision.js`, `tpf-profiles.json` |
+| 3 | **Thresholds (all three profiles), each with a `source` note.** PM2.5 36/60 and PM10 60/100 µg/m³: the actions are the India NAAQS 24-h limits applied to instantaneous values (documented simplification); the warns are 60 % of action (owner choice). CO2 1000/1500 ppm. `rh_low`/`rh_high` 35/60 %. Timing values stay PLACEHOLDER | `tpf-profiles.json`; `decision.js` default `rh_low` 35 |
+| 4 | **Compact payload** for both paths: `{fan, mist, aqi_10min, aqi_30min, calculated_at, tpf:{pm25\|pm10\|co2:{s, eta}}, alerts:[≤3 codes], reason, v}`. `s` ∈ CLEAR/APPROACHING/EXCEEDED/NO_DATA; `eta` only when APPROACHING. Worst case 700 bytes or less (tested). Per-parameter detail (status, eta_s, confidence, current, samples_used), alert objects and full reasons go only to the local compare log | `compactPayload()`, `alertCodes()`; `decide()` now also returns one short `reason` |
+| 5 | **Live mode.** `--shadow` \| `--live` (exactly one). `WRITE_PATHS_BY_MODE` gives shadow = `forecast_shadow`, and live = `forecast` + `forecast_shadow`. Every mode needs `--i-approve-shadow-write`. `--live` also needs `--i-approve-live-forecast`, and with `mist_enabled: true` also `--i-approve-live-mist`. Live flags are refused in shadow mode. The shutdown write `{fan:false, mist:false, reason:"service stopping"}` goes to every active path | `prediction-service.js` (`checkStart`, `writeGuarded(rtdb, id, mode, path, value)`) |
+| 5b | **Refresh 25 s** (was 30 s). Contract §7 needs `calculated_at` refreshed at least every 30 s; with a 5 s tick a 30 s target can produce 35 s gaps | `REFRESH_MS` |
+| 6 | **`scripts/compare-summary.js <compare.jsonl> [--max-gap-s 60]`**. Reports: covered hours and gaps, fan switches/hour, % fan/mist on (time-weighted), reasons histogram, stale periods (all, and after the first update), agreement of the service fan with `device_fan` while `device_mode == SMART`, and an acceptance block | new script + `test/fixtures/compare-sample.jsonl` |
+| 7 | **Runbook rewritten**: shadow → summary → live → stop; go-live acceptance; rollback; crash risk without the ESP1 staleness patch | `PREDICTION_SERVICE_RUNBOOK.md` |
+
+### 6.2 Tests that changed because of the new values or behaviour
+
+| Test file | What changed | Why |
+| --- | --- | --- |
+| `test/prediction-service.test.js` (rewritten, 14 → 21) | **Cadence** test now expects writes at 0, 25, …, 225 s | Refresh 25 s (5b) |
+| | **Reboot** test uses PM 80 instead of 60 | The new action is 60, so 60 would sit on the threshold |
+| | **CO2 alert** test ramps to 1450 ppm over 1200 s | The action is 1500, so the old 950 ppm never alerted |
+| | **Cold-start** expectations now include `waiting for device update` | Freshness baseline (1) |
+| | **Payload and compare-line** key checks updated | Compact payload (4) |
+| `test/decision.test.js` (18 → 21) | The `run()` helper defaults to `{mist_enabled: true}` | The mist-policy tests still test the mist rules; the new default is tested separately |
+| | **Profile test** rewritten | `rh_*` / `mist_enabled` are OWNER_SET with a `source`; the `office` RH band is now 35/60 |
+| `test/tpf.test.js` | **Profiles test** checks `thresholds_status: "OWNER_SET"`, a `source` per value and the exact 36/60, 60/100, 1000/1500 values | Was `owner_must_confirm: true` |
+| `scripts/forecast-eval.js` | The closed-loop actuation simulation passes `mist_enabled: true` | It is a mist/PM-separation comparison. Its numbers are unchanged from P2 because RH 30 % is below both the old 40 and the new 35 |
+
+Not edited: `test/forecast-eval.test.js`, `security.test.js`, `telemetry.test.js`,
+`sensor-recorder.test.js`, `ingest-clean.test.js`, `tpf-eval.test.js`.
+
+### 6.3 New and updated tests
+
+**Service, 21 tests:**
+- **Paths:** both modes' path sets; a mode-aware write guard (13 forbidden paths in both modes, plus
+  `forecast` in shadow, plus an unknown mode).
+- **Source guard:** the one `/forecast'` literal is exactly the `live:` allow-list line; two `.set(`;
+  one `rtdb.set(` call site.
+- **Firebase and refusals:** no Firebase on require; `checkStart` covers 10 refusal paths, the
+  accepted shadow/live/profile combinations and the 3 mist-approval cases; 4 CLI refusals exit 2.
+- **Payload:** compact payload and status mapping; worst case ≤ 700 bytes; refresh cadence ≤ 30 s.
+- **Modes:** live writes identical payloads to both paths and the shutdown write goes to both; shadow
+  never writes `forecast`.
+- **Freshness:** a stale snapshot at start stays "waiting" through 120 s, is stale at 125 s and fresh
+  after a counter change; no sensors at all ends stale with `DEVICE_STALE`.
+- **Mist:** disabled, plus a control run with mist enabled.
+- **Carried over from P2:** stale → immediate write; CO2 alert → immediate write; warm start; policy
+  persistence; reboot; warming-up hold; retry after a failed write; shutdown; clean logs.
+
+**Decision, +3 tests:** `mist_enabled` default; freshness link (waiting/hold, stale at 121 s,
+unknown fan, update seen); short reasons.
+
+**Summary, 3 tests:** the fixture with hand-worked numbers (1.333 h covered, 1 gap of 7200 s,
+4 switches = 3.0/h, fan 62.5 %, mist 12.5 %, reasons histogram, 2 stale periods both after the
+first update, SMART agreement 6/9 = 66.7 %, acceptance flags); fallback for P2 logs without
+`reason`, and empty input; CLI.
+
+### 6.4 Results (exact)
+
+| Command | Before (HEAD `2f90276`) | After |
+| --- | --- | --- |
+| `npm run check` | exit 0, 18 `node --check` targets | exit 0, 19 targets (+ `scripts/compare-summary.js`) |
+| `npm test` | `tests 116 / pass 116 / fail 0` | `tests 129 / pass 129 / fail 0` |
+| TPF shared vectors | — | regenerated output byte-identical to the committed fixture |
+
+`+13` = service +7, decision +3, compare-summary +3.
+
+The synthetic actuation numbers are unchanged from §4: the run passes `mist_enabled: true`
+explicitly, and RH 30 % is below both RH bands.
+
+### 6.5 Still open
+
+- **No real-data run yet.** The go-live acceptance (runbook §3) needs a ≥ 1 h shadow run on the
+  unit.
+- **The live gate (runbook §7):** dev1's OK, and the ESP1 staleness patch flashed (or the owner
+  accepting the crash risk for a supervised run with mist disabled).
+- **The NAAQS simplification:** 24-h limits applied to instantaneous values make the fan react to
+  short peaks. Owner-accepted, but not validated.
+- **Unchanged from §5:**
+  - recordings have no pruning;
+  - admin credentials can write anywhere (the guard is code-level);
+  - the database URL/project match is unchecked;
+  - mq135 is not evaluated.

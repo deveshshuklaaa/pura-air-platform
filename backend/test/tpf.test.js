@@ -153,16 +153,20 @@ test('hysteresis: trigger after K consecutive, release only after calm hold, ins
   assert.deepEqual(h, { active: false, consecutive: 0, release_since_ms: null });
 });
 
-test('environment profiles file: three profiles, placeholder-marked, warn < action', () => {
+test('environment profiles file: three profiles, owner-set sourced thresholds, warn < action', () => {
   const doc = JSON.parse(fs.readFileSync(path.join(__dirname, '../config/tpf-profiles.json'), 'utf8'));
   assert.match(doc.status, /PLACEHOLDER/); assert.match(doc.status, /owner must confirm/);
   assert.deepEqual(Object.keys(doc.profiles).sort(), ['classroom', 'home', 'office']);
   for (const name of Object.keys(doc.profiles)) {
-    assert.equal(doc.profiles[name].owner_must_confirm, true);
+    // P2b: thresholds are OWNER_SET with a source note per value (were PLACEHOLDER, owner_must_confirm).
+    assert.equal(doc.profiles[name].thresholds_status, 'OWNER_SET');
     for (const p of ['pm25', 'pm10', 'co2']) {
       const th = tpf.resolveThresholds(doc, name, p);
       assert.ok(th.warn < th.action);
+      assert.ok(typeof doc.profiles[name][p].source === 'string' && doc.profiles[name][p].source.length > 0);
     }
+    assert.deepEqual(['pm25', 'pm10', 'co2'].map((p) => tpf.resolveThresholds(doc, name, p)),
+      [{ warn: 36, action: 60 }, { warn: 60, action: 100 }, { warn: 1000, action: 1500 }]);
     assert.equal(tpf.resolveThresholds(doc, name, 'mq135'), null);
   }
   assert.equal(doc.mq135_experimental.warn_ratio, tpf.DEFAULTS.mq135_warn_ratio);

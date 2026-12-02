@@ -383,7 +383,8 @@ function simulateActuation(scenario, policy) {
       for (const [parameter, thresholds] of [['pm25', PM_TH], ['pm10', PM10_TH], ['co2', CO2_TH]]) {
         outputs[parameter] = tpfEngine.evaluateParameter({ parameter, samples: toTpfSamples(samples, parameter), now: t, thresholds });
       }
-      const r = decisionPolicy.decide(outputs, samples.at(-1), state, t, decisionPolicy.DEFAULTS);
+      // Mist enabled on purpose: this simulation compares mist/PM separation (the P2b default is mist OFF).
+      const r = decisionPolicy.decide(outputs, samples.at(-1), state, t, { ...decisionPolicy.DEFAULTS, mist_enabled: true });
       state = r.nextPolicyState;
       nextFan = r.fan;
       nextMist = r.mist;
@@ -429,7 +430,7 @@ function evaluateActuationSynthetic({ seedsPerCase = 5 } = {}) {
       + 'settings; the fan does not change the simulated air. Not evidence of real-world behaviour.',
     definitions: {
       step_s: STEP_S, minutes_per_run: 60, mist_physical_settle_s: MIST_PHYSICAL_SETTLE_S,
-      tpf_decision: 'ingest-clean.js -> tpf.js (pm25, pm10, co2) -> decision.js with default (PLACEHOLDER) settings',
+      tpf_decision: 'ingest-clean.js -> tpf.js (pm25, pm10, co2) -> decision.js with default settings and mist_enabled: true',
       reactive: 'fan while measured PM2.5 >= 35; mist whenever RH < 40% and fan off; no mist/PM separation',
       pm_samples_excluded: 'clean samples flagged pm_contaminated or reboot_warmup (excluded from PM TPF)',
       totals: 'summed over all runs of the family',

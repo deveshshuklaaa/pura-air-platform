@@ -23,7 +23,8 @@ const noPm = () => ({ pm25: out('pm25', 'INSUFFICIENT_DATA'), pm10: out('pm10', 
 const humid = (sec, rh, deviceFan = undefined) => ({ t_ms: T0 + sec * S, humidity: rh, device_fan: deviceFan });
 
 // Runs decide() over [sec, tpfOutputs, latestClean] steps, threading the state.
-function run(steps, profile = {}, state = initialPolicyState()) {
+// Mist-policy tests run with mist enabled; the P2b default (mist_enabled: false) is tested separately.
+function run(steps, profile = { mist_enabled: true }, state = initialPolicyState()) {
   const results = [];
   for (const [sec, outputs, latest = humid(sec, 50)] of steps) {
     const r = decide(outputs, latest, state, T0 + sec * S, profile);
@@ -246,14 +247,66 @@ test('outputs are JSON booleans and reasons are strings; JSON round-trip is exac
   assert.throws(() => decide({}, null, null, T0, { rh_low: 70, rh_high: 60 }), /rh_low/);
 });
 
-test('profile file: every decision setting is a PLACEHOLDER and resolves to the defaults', () => {
+test('profile file: timing values PLACEHOLDER, owner-set values sourced, resolves to the defaults', () => {
   const doc = JSON.parse(fs.readFileSync(path.join(__dirname, '../config/tpf-profiles.json'), 'utf8'));
   assert.match(doc.decision.status, /PLACEHOLDER/);
-  for (const [key, entry] of Object.entries(doc.decision.settings)) assert.equal(entry.status, 'PLACEHOLDER', key);
+  const ownerSet = ['mist_enabled', 'rh_low', 'rh_high'];
+  for (const [key, entry] of Object.entries(doc.decision.settings)) {
+    if (ownerSet.includes(key)) { assert.equal(entry.status, 'OWNER_SET', key); assert.match(entry.source, /owner decision/); }
+    else assert.equal(entry.status, 'PLACEHOLDER', key);
+  }
   assert.deepEqual(Object.keys(doc.decision.settings).sort(), Object.keys(DEFAULTS).sort());
   assert.deepEqual(resolveDecisionConfig(doc), { ...DEFAULTS });
-  assert.equal(resolveDecisionConfig(doc, 'office').rh_low, 40);
+  const office = resolveDecisionConfig(doc, 'office');
+  assert.deepEqual([office.rh_low, office.rh_high, office.mist_enabled], [35, 60, false]);
   assert.throws(() => resolveDecisionConfig(doc, 'hospital'), /unknown environment profile/);
+  assert.throws(() => decide({}, null, null, T0, { mist_enable: true }), /unknown decision setting/);
+});
+
+test('P2b: mist_enabled defaults to false -> mist always OFF, reason "mist disabled"', () => {
+  assert.equal(DEFAULTS.mist_enabled, false);
+  // Dry air, PM known clean: the conditions that start mist when enabled (see the F1 tests).
+  const steps = Array.from({ length: 40 }, (_, k) => [k * 10, clearPm(), humid(k * 10, 20)]);
+  for (const r of run(steps, {})) {
+    assert.equal(r.mist, false);
+    assert.ok(r.reasons.includes('mist disabled'));
+  }
+  assert.equal(run(steps, { mist_enabled: true })[0].mist, true); // control
+  // Disabling turns a running mist OFF at the next evaluation.
+  const on = run([[0, clearPm(), humid(0, 20)]]);
+  assert.equal(on[0].mist, true);
+  assert.equal(decide(clearPm(), humid(10, 20), on[0].nextPolicyState, T0 + 10 * S, {}).mist, false);
+});
+
+test('P2b: freshness baseline - waiting for device update, then stale after 120 s without a change', () => {
+  const link = (fan, seen = false) => ({ update_seen: seen, attached_at_ms: T0, device_fan: fan });
+  const latest = humid(0, 50, true); // a snapshot that looks fresh by receipt time
+  for (const fan of [true, false]) {
+    const r = decide(clearPm(), latest, initialPolicyState(), T0 + 120 * S, { mist_enabled: true }, link(fan));
+    assert.deepEqual([r.fan, r.mist, r.reason], [fan, false, 'waiting for device update']);
+    assert.match(r.reasons.join(), /first snapshot after attaching is a baseline only/);
+  }
+  const stale = decide(clearPm(), humid(121, 50, false), initialPolicyState(), T0 + 121 * S, {}, link(false));
+  assert.deepEqual([stale.fan, stale.mist, stale.reason], [true, false, 'device data stale']);
+  assert.match(stale.reasons.join(), /no sensors\.counter change since the service attached 121 s ago/);
+  // Unknown device fan while waiting: keep the policy's fan.
+  assert.equal(decide(noPm(), null, initialPolicyState(), T0, {}, { update_seen: false, attached_at_ms: T0 }).fan, false);
+  // Once an update is seen the ordinary rules apply (no link = the P1b/P2 behaviour).
+  const seen = decide(clearPm(), latest, initialPolicyState(), T0 + 300 * S, {}, link(true, true));
+  assert.equal(seen.reason, 'device data stale'); // latest receipt 300 s old
+  assert.equal(decide(clearPm(), humid(300, 50), initialPolicyState(), T0 + 300 * S, {}, link(true, true)).reason, 'PM clear');
+});
+
+test('P2b: one short reason string per decision', () => {
+  const hot = { pm25: out('pm25', 'EXCEEDED', { current: 40 }), pm10: out('pm10', 'CLEAR', { action: 100, warn: 50 }) };
+  const r = run([[0, hot], [10, hot], [20, hot], [30, clearPm()], [400, clearPm()], [410, noPm()]]);
+  assert.deepEqual(r.map((x) => x.reason), [
+    'PM trigger pending', 'PM trigger pending', 'fan on: pm25 EXCEEDED', 'fan on: release hold', 'fan off: PM clear', 'service warming up',
+  ]);
+  const co2 = run([[0, { ...clearPm(), co2: out('co2', 'APPROACHING', { action: 1400, eta: 300 }) }]], {});
+  assert.equal(co2[0].reason, 'co2: ventilate');
+  assert.equal(run([[0, clearPm(), humid(0, 20)]])[0].reason, 'mist on: dry air');
+  for (const x of [...r, ...co2]) assert.ok(typeof x.reason === 'string' && x.reason.length <= 40, x.reason);
 });
 
 test('pipeline: mist-inflated PM is excluded and never triggers the fan (control: unflagged does)', () => {
