@@ -1,6 +1,8 @@
 # PURA AIR: requirements traceability (patent specification to repository)
 
-Phase P1, 1 December 2026. Branch `wip/phase-3a-3c`, base `8654d0c` plus uncommitted P1 work.
+Phase P1b, 2 December 2026. Branch `wip/phase-3a-3c`, base `cc48e5d` plus uncommitted P1b work.
+P1b added `backend/ingest-clean.js` and `backend/decision.js`, plus the RTDB contract
+`docs/development/PURA_AIR_RTDB_CONTRACT.md`.
 
 Rows are keyed only by **claim numbers, figure step numbers and reference numerals** of the
 private complete specification and drawings. That source is not reproduced here. Each
@@ -14,127 +16,144 @@ private complete specification and drawings. That source is not reproduced here.
 - **PARTIAL:** some of it exists. The gap is named in the row.
 - **MISSING:** nothing in the repository implements it.
 
-**Legacy**: the archived ESP1/ESP2 Arduino firmware (`firmware/legacy`, analysed in
-`docs/development/PHASE_3D_LEGACY_HARDWARE_BUILD_RECONCILIATION.md`, "3D-A"). Its behaviour is
-**expected from source, not verified on hardware**.
+**Owner**
 
-**Hardware facts to respect**
-- Fan (291) and mist (294) are **ON/OFF relays** with no speed control (legacy ESP2 GPIO27/GPIO14).
-- The HEPA (292) and carbon (293) filters are **passive** media in the fan air path; they are only
-  "operated" by running the fan. Unverified.
+| Owner | Responsibility |
+| --- | --- |
+| `dev1-firmware` | Flashed ESP1/ESP2 firmware and anything that must run on the device |
+| `devesh-service` | Backend and prediction service (`backend/`) |
+| `devesh-app` | Flutter app (`lib/`) |
+| `joint` | Needs both firmware and service/app changes, or owner decisions |
 
-**Planned phases** (proposals for owner approval):
+**Contract**: `docs/development/PURA_AIR_RTDB_CONTRACT.md` describes the flashed 31 Oct ESP1 build
+(owner-confirmed). It is derived from source, not observed.
+- ESP1 reads `controls/mode` (ECO/POWER/SMART).
+- In SMART mode it reads `forecast/fan` and `forecast/mist` as booleans, with no staleness check.
+- It writes `sensors`/`state`/`status` every 5 s.
+
+**Legacy**: that same archived firmware, analysed in
+`docs/development/PHASE_3D_LEGACY_HARDWARE_BUILD_RECONCILIATION.md` ("3D-A"). Its behaviour is
+expected from source, not verified on hardware.
+
+**Hardware facts**
+- Fan (291) and mist (294) are **ON/OFF relays** with no speed control.
+- HEPA (292) and carbon (293) are **passive** media in the fan path (unverified).
+
+**Planned phases** (proposals):
 
 | Phase | Scope |
 | --- | --- |
-| P1 | TPF engine, environment profiles, shared vectors, synthetic evaluation (this phase) |
-| P2 | Server: run TPF on ingest; write TPF output and adaptive-control hints to the database; alerts |
-| P3 | App: show TPF status/ETA, select an environment profile, threshold settings, persisted alert preferences |
-| P4 | Edge: integrate TPF on ESP1; mode logic incl. Balanced/Idle; mist/PM sensing scheduler; offline control |
+| P1 / P1b | TPF engine; profiles; shared vectors; cleaning; fan/mist decision policy; synthetic evaluation (done, pure JS) |
+| P2 | Service: run cleaning, TPF and decision on live readings; write a shadow `forecast_shadow` (Admin SDK); alerts. Switching to the real `forecast` needs owner approval |
+| P3 | App: TPF status/ETA, profile selection, alert preferences |
+| P4 | Firmware (dev1): forecast staleness patch, device identity, mist/PM scheduling on the edge, optional C++ TPF integration |
 | hardware | Physical checks per `docs/development/PURA_AIR_HARDWARE_VALIDATION_HANDOFF.md` |
 
 ## Claims
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| Claim 1 (device) | Device (105) acquires indoor environmental data | Legacy ESP1 is the live path. New firmware: `firmware/src/sensor_acquisition.cpp`, `PmsDecoder`/`Scd40` in `lib/PuraCore`; network publication locked by `publication_policy.h` | PARTIAL | Host tests `firmware/scripts/test_host.py`; 3D-A §3 | P4, hardware |
-| Claim 1 (server) | Server (115) derives predictive insights from current and historical data | `backend/forecast.js` `buildForecast` (linear AQI fit, +10/+30 min) on the last 60 history points via `durable-telemetry.js`; TPF engine `backend/tpf.js` exists but is not wired | PARTIAL | `test/telemetry.test.js`, `test/forecast-eval.test.js`, `test/tpf.test.js` | P2 |
-| Claim 1 (user device) | User device (125) receives data and insights | Flutter app reads RTDB `state`/`forecast` and Firestore history (`FirestoreDeviceRepository`); prototype forecast shown, no TPF | PARTIAL | `test/telemetry_test.dart`, `test/legacy_telemetry_test.dart` | P3 |
-| Claim 1 (TPF) | Insights include threshold-proximity forecasting: approach of a parameter toward a predefined condition | P1: `backend/tpf.js` `evaluateParameter` and `firmware/lib/PuraCore/src/tpf.{h,cpp}` (status, slope, ETA, confidence) | PARTIAL | `test/tpf.test.js`; `firmware/scripts/test_tpf.py` (472 shared evaluations); synthetic only | P2, P4 |
-| Claim 1 (pre-emptive action) | Device starts treatment from TPF before the condition occurs | Not in the new stack. Legacy SMART follows boolean `fan`/`mist` in `/forecast`, whose writer is unknown (3D-A N7). TPF hysteresis helper `stepHysteresis`/`Hysteresis::step` gives a trigger signal, unused | MISSING | 3D-A N7; `test/tpf.test.js` hysteresis | P4, hardware |
-| Claim 2 | Device has sensor unit (265) for PM, gas, CO2, temperature, humidity; dual controllers (275A/275B) on a serial link; comms (280); local memory (285); actuation (290) | Sensors: PMS5003/7003 (PM), SCD4x (CO2, temperature, humidity), MQ135 (raw gas ADC). Legacy ESP1/ESP2 over UART (JSON plus `MODE:`/`FAN:`/`MIST:`). New firmware reserves UART1 for ESP2 but does not implement it (`board_config.h` `esp2Implemented = false`). Local memory is RAM only (`Outbox` 4 events, TPF rings) | PARTIAL | 3D-A §3–4; `board_config.h` | P4, hardware |
-| Claim 3 | Edge controller does local evaluation and mode selection | Legacy ESP1 computes a local AQI and holds mode (buttons/RTDB). New firmware: TPF edge engine (P1) not integrated into a mode decision | PARTIAL | 3D-A §3; `test_tpf.py` | P4 |
-| Claim 4 | Actuation controls fan (291), HEPA (292), carbon (293), mist (294) | Legacy ESP2 `relays.cpp`: fan and mist ON/OFF relays. HEPA/carbon have no actuator (passive, fan-driven, unverified) | PARTIAL | 3D-A §4 pin table | hardware |
-| Claim 5 | Server does historical and trend analysis | Firestore history (`firestore.js` `saveHistoryRecord`, `getRecentHistory`); slope in `forecast.js` and `tpf.js`; no recurring-pattern detection | PARTIAL | `test/telemetry.test.js`, `test/tpf.test.js` | P2 |
-| Claim 6 | Treatment = ventilation, filtration, conditioning | Fan relay (airflow through passive filters) and mist relay (legacy) | PARTIAL | 3D-A §3 | hardware |
-| Claim 7 | Mist operation coordinated with sensing | P1: TPF ignores samples flagged `mist_contaminated` (JS and C++). Nothing sets the flag yet; no coordination found in legacy source | PARTIAL | `mist_contaminated` vector with an unflagged control (`test/tpf.test.js`) | P4, hardware |
-| Claim 8 | PM sampled in intervals separate from mist intervals | No sensing/mist scheduler in legacy or new firmware | MISSING | — | P4, hardware |
-| Claim 9 | User device shows data, insights, alerts, device status from the server | Dashboard, history, Online/Checking/Offline status, prototype forecast. Alerts screen toggles are local widget state only; backend sends no alerts (`NotificationService` is client-only) | PARTIAL | `test/legacy_telemetry_test.dart`, `test/telemetry_test.dart` | P2, P3 |
-| Claim 10 | Edge keeps evaluating and controlling during server outages | Legacy: ESP2 ECO/POWER/MANUAL relays work locally; SMART depends on cloud `/forecast`. New: `WifiRecovery`, `Outbox` (4 events). TPF edge engine is pure and offline-capable but not integrated | PARTIAL | Host tests; handoff offline test O1–O7 not yet run | P4, hardware |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| Claim 1 (device) | Device (105) acquires indoor environmental data | Flashed legacy ESP1 writes `sensors`/`state` every 5 s (contract §1). New firmware acquisition is host-tested only, with publication locked | PARTIAL | dev1-firmware | Contract §1; `firmware/scripts/test_host.py` | hardware |
+| Claim 1 (server) | Server (115) derives predictive insights from current and historical data | `forecast.js` (+10/+30 min AQI) is live for v2 telemetry. `ingest-clean.js` → `tpf.js` → `decision.js` are pure and not wired to live data | PARTIAL | devesh-service | `test/telemetry.test.js`, `test/tpf.test.js`, `test/decision.test.js` | P2 |
+| Claim 1 (user device) | User device (125) receives data and insights | App reads RTDB/Firestore; legacy freshness, prototype trend, legacy mode/fan/mist. No TPF view | PARTIAL | devesh-app | `test/legacy_telemetry_test.dart`, `test/legacy_controls_test.dart` | P3 |
+| Claim 1 (TPF) | Insights include threshold-proximity forecasting toward a predefined condition | `backend/tpf.js` (status, slope, ETA, confidence; P1b: PM cleaning flags). The C++ `firmware/lib/PuraCore/src/tpf.{h,cpp}` is a **reference for dev1, not integrated** | PARTIAL | devesh-service (JS); dev1-firmware (C++ use) | `test/tpf.test.js`; `test_tpf.py` (472 shared evaluations); synthetic only | P2, P4 |
+| Claim 1 (pre-emptive action) | Device starts treatment from TPF before the condition occurs | Device side exists: SMART switches relays from `forecast/fan`/`mist` (contract §2). `decision.js` produces those booleans from TPF. Nothing writes them: wiring is P2, shadow path first | PARTIAL | joint | `test/decision.test.js` (PM spike → fan after K); contract §5 | P2, hardware |
+| Claim 2 | Sensor unit (265), dual controllers (275A/275B) on serial, comms (280), local memory (285), actuation (290) | PMS7003, SCD40, MQ135 (raw ADC). ESP1 and ESP2 over UART; ESP2 drives relays. Local memory is RAM only | PARTIAL | dev1-firmware | Contract §1–3; 3D-A §3–4 | hardware |
+| Claim 3 | Edge does local evaluation and mode selection | ESP1 computes a local AQI and applies the ECO/POWER/SMART outputs; ESP2 buttons change mode. No TPF on the edge | PARTIAL | dev1-firmware | Contract §3 | P4 |
+| Claim 4 | Actuation controls fan (291), HEPA (292), carbon (293), mist (294) | Fan and mist ON/OFF relays (ESP2 GPIO27/14). HEPA/carbon passive, fan-driven | PARTIAL | dev1-firmware | Contract §3; 3D-A §4 | hardware |
+| Claim 5 | Server historical and trend analysis | Firestore history (v2); TPF least-squares trend; no recurring-pattern detection. Legacy writes no history | PARTIAL | devesh-service | `test/telemetry.test.js`, `test/tpf.test.js` | P2 |
+| Claim 6 | Treatment = ventilation, filtration, conditioning | Fan relay (airflow through passive filters) and mist relay | PARTIAL | dev1-firmware | Contract §3 | hardware |
+| Claim 7 | Mist operation coordinated with sensing | **Server-side, SMART mode:** `decision.js` runs mist only when PM is known clean and the fan is off, caps a run at `mist_max_on_s`, then holds a mist-free window. `ingest-clean.js` flags `pm_contaminated` (mist ON + `settle_s`) and TPF excludes those PM samples. **Firmware-level** coordination (POWER/manual mist) is dev1's | PARTIAL | joint (service: devesh-service; firmware: dev1-firmware) | `test/decision.test.js` (dry air, mist-inflated PM), `test/ingest-clean.test.js` | P2, P4 |
+| Claim 8 | PM sampled in intervals separate from mist intervals | **Server-side, SMART mode:** forced OFF window ≥ `settle_s + pm_sense_s` after each mist run; mist restarts only after clean PM data refills TPF. Not possible in POWER mode (contract §5). **Firmware-level** scheduling is dev1's | PARTIAL | joint (service: devesh-service; firmware: dev1-firmware) | `test/decision.test.js` ("dry air: mist limited to 300 s…") | P2, P4 |
+| Claim 9 | User device shows data, insights, alerts, device status | Dashboard, history, status, prototype trend. `decision.js` builds `ventilate` alert objects; none are delivered or shown | PARTIAL | devesh-app (display); devesh-service (delivery) | app widget tests; `test/decision.test.js` (CO2) | P2, P3 |
+| Claim 10 | Edge keeps evaluating and controlling during server outages | ECO/POWER and ESP2 buttons work locally. SMART keeps the **last** `forecast` booleans forever: no staleness check in the flashed build. **Staleness patch proposed (contract §7), not flashed** | PARTIAL | dev1-firmware | Contract §2, §7; handoff offline test not run | P4, hardware |
 
 ## Operating modes
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| Eco mode (105) | Low-energy operating mode | Legacy ECO = fan ON, mist OFF | PARTIAL | 3D-A §3 (`control.cpp`); unverified | P4, hardware |
-| Balanced mode (105) | Intermediate operating mode | None. With ON/OFF relays it can only be a duty-cycle or threshold policy, not a speed | MISSING | — | P4 |
-| Power mode (105) | Maximum treatment mode | Legacy POWER = fan ON, mist ON | PARTIAL | 3D-A §3; unverified | P4, hardware |
-| Smart mode (105) | Predictive mode acting before deterioration | Legacy SMART follows `/forecast` `fan`/`mist` booleans (writer unknown, N7; the new backend forecast has no such fields). TPF engine ready, not connected | PARTIAL | 3D-A N7; `test/tpf.test.js` | P2, P4 |
-| Idle mode (105) | Resting mode | None. The older legacy build had an `IDEAL` mode, not "Idle" (3D-A N2) | MISSING | 3D-A §3.5 | P4 |
-| (275) mode categories | Monitoring, purification, conditioning and predictive operating modes | Not modelled as such; legacy MANUAL toggles relays directly | MISSING | — | P4 |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| Eco mode (105) | Low-energy mode | Flashed ECO = fan ON, mist OFF. App can select it (`setLegacyMode`, update-only) | PARTIAL | dev1-firmware (behaviour); devesh-app (command) | Contract §3; `test/legacy_controls_test.dart` | hardware |
+| Balanced mode (105) | Intermediate mode | Not in firmware (contract §3). With ON/OFF relays it can only be a duty-cycle policy | MISSING | joint | — | P4 |
+| Power mode (105) | Maximum treatment | Flashed POWER = fan ON, mist ON; the app asks for confirmation first | PARTIAL | dev1-firmware; devesh-app | Contract §3; app tests | hardware |
+| Smart mode (105) | Predictive mode acting before deterioration | Flashed SMART follows `forecast/fan`/`mist`. `decision.js` provides the policy (TPF fan trigger, CO2 alerts, mist cycling, fail-safes); it is not wired and has no writer yet | PARTIAL | joint | `test/decision.test.js`; contract §5 | P2 |
+| Idle mode (105) | Resting mode | Not in firmware | MISSING | joint | Contract §3 | P4 |
+| (275) mode categories | Monitoring, purification, conditioning, predictive modes | Not modelled as such | MISSING | joint | — | P4 |
 
 ## FIG. 5 method steps
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| FIG.5 step 505 | Acquire environmental data | Legacy ESP1 every 5 s; new `TelemetryPipeline` (10 s), host-tested only | PARTIAL | `test_host.py`; 3D-A | P4, hardware |
-| FIG.5 step 510 | Local analysis | Legacy local AQI; P1 edge TPF engine (not integrated) | PARTIAL | `test_tpf.py` | P4 |
-| FIG.5 step 515 | Determine air-quality status | Legacy AQI/dominant pollutant; TPF status CLEAR/APPROACHING/EXCEEDED/INSUFFICIENT_DATA | PARTIAL | `test/tpf.test.js` | P4 |
-| FIG.5 step 520 | Decide whether treatment is needed, incl. predictive info | TPF status plus hysteresis is the decision primitive (P1), not yet in any control loop | PARTIAL | shared vectors (hysteresis per evaluation) | P4 |
-| FIG.5 step 525 | Enter purification mode | User-selected legacy modes; automatic only via legacy SMART booleans | PARTIAL | 3D-A | P4 |
-| FIG.5 step 530 | Run fan/filtration | Fan relay; passive HEPA/carbon | PARTIAL | 3D-A §4 | hardware |
-| FIG.5 step 535 | Re-evaluate after purification | No post-purification evaluation | MISSING | — | P4 |
-| FIG.5 step 540 | Decide/enter conditioning mode | Mist ON in POWER/SMART/MANUAL only; no condition-based decision | PARTIAL | 3D-A | P4 |
-| FIG.5 step 545 | Generate and disperse mist | Mist relay (ON/OFF) | PARTIAL | 3D-A §4 | hardware |
-| FIG.5 step 550 | Transmit data to server | Legacy writes RTDB directly. New firmware HTTPS ingest is implemented but locked (`PURA_NETWORK_PUBLISH_ENABLED` `#error`). Backend ingest `server.js` `createHttpServer` + `durable-telemetry.js` | PARTIAL | `test/telemetry.test.js`, emulator suites | P4 |
-| FIG.5 step 555 | Historical analysis | Last 60 history points used by `buildForecast`; legacy writes no history | PARTIAL | `test/telemetry.test.js` | P2 |
-| FIG.5 step 560 | Generate predictive insights | `forecast.js` (+10/+30 min AQI); `tpf.js` not wired | PARTIAL | `test/forecast-eval.test.js`, `test/tpf.test.js` | P2 |
-| FIG.5 step 565 | Store in database | v2 telemetry: Firestore history + RTDB `state`/`forecast` (`durable-telemetry.js`); no TPF/alert records | PARTIAL | emulator suites | P2 |
-| FIG.5 step 570 | Provide data to user device | App RTDB/Firestore listeners | PARTIAL | `test/telemetry_test.dart` | P3 |
-| FIG.5 step 575 | Display analytics and alerts | Dashboard/history yes; alerts no | PARTIAL | app widget tests | P3 |
-| FIG.5 step 580 | Continue monitoring (loop) | Legacy 5 s loop; `TelemetryPipeline` interval loop (host) | PARTIAL | `test_host.py`; hardware not observed | hardware |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| FIG.5 step 505 | Acquire environmental data | ESP1 every 1 s, uploaded every 5 s | PARTIAL | dev1-firmware | Contract §1 | hardware |
+| FIG.5 step 510 | Local analysis | ESP1 local AQI; no edge TPF | PARTIAL | dev1-firmware | Contract §1 | P4 |
+| FIG.5 step 515 | Determine air-quality status | Edge AQI; service-side TPF statuses (pure) | PARTIAL | devesh-service | `test/tpf.test.js` | P2 |
+| FIG.5 step 520 | Decide whether treatment is needed, incl. predictive info | `decision.js` `decide()` (K-consecutive TPF trigger, fail-safe on missing PM data) | PARTIAL | devesh-service | `test/decision.test.js` | P2 |
+| FIG.5 step 525 | Enter purification mode | User-selected modes; in SMART the `decision.js` fan output (not wired) | PARTIAL | joint | as above | P2 |
+| FIG.5 step 530 | Run fan/filtration | Fan relay; passive filters | PARTIAL | dev1-firmware | Contract §3 | hardware |
+| FIG.5 step 535 | Re-evaluate after purification | `decision.js` release: fan OFF only after PM stays below action − margin, not rising, for `release_hold_s`, and after the minimum ON time | PARTIAL | devesh-service | `test/decision.test.js` (decline) | P2 |
+| FIG.5 step 540 | Decide/enter conditioning mode | `decision.js` mist: only with fresh RH < `rh_low`, never at ≥ `rh_high`, never during PM purification | PARTIAL | devesh-service | `test/decision.test.js` (humid / missing humidity) | P2 |
+| FIG.5 step 545 | Generate and disperse mist | Mist relay | PARTIAL | dev1-firmware | Contract §3 | hardware |
+| FIG.5 step 550 | Transmit data to server | Legacy ESP1 writes RTDB directly; new-firmware HTTPS ingest locked | PARTIAL | dev1-firmware | Contract §1 | P4 |
+| FIG.5 step 555 | Historical analysis | v2 history; `ingest-clean.js` prepares legacy readings (receipt time, reboot, range, mist flags) | PARTIAL | devesh-service | `test/ingest-clean.test.js` | P2 |
+| FIG.5 step 560 | Generate predictive insights | `forecast.js` live (v2); `tpf.js` + `decision.js` pure, not wired | PARTIAL | devesh-service | backend tests | P2 |
+| FIG.5 step 565 | Store in database | v2 history/state; no TPF/decision/alert records | PARTIAL | devesh-service | emulator suites | P2 |
+| FIG.5 step 570 | Provide data to user device | App listeners | PARTIAL | devesh-app | app tests | P3 |
+| FIG.5 step 575 | Display analytics and alerts | Dashboard/history; no alerts | PARTIAL | devesh-app | app tests | P3 |
+| FIG.5 step 580 | Continue monitoring | ESP1 5 s loop | PARTIAL | dev1-firmware | Contract §1 | hardware |
 
 ## Server modules (FIG. 3)
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| (305) | Communication interface for devices and users | `server.js` `createHttpServer` (device ingest, auth) + `user-api.js` | DONE | `test/security.test.js`, emulator suites | — |
-| (310) | Device management (identity, connectivity, state, config, firmware info) | `device-security.js` (pairing codes, rename, remove, device credentials); no firmware-version tracking | PARTIAL | `test/security.test.js` | P2 |
-| (315) | Receive, validate, aggregate device data | `telemetry-contract.js` `validateEvent`/`validateTime`, idempotent ingest; no aggregation | PARTIAL | `test/telemetry.test.js` | P2 |
-| (320) | Historical repository | `firestore.js` history + retention cleanup; no alert/predictive records | PARTIAL | `test/telemetry.test.js` | P2 |
-| (325) | Trend analysis (patterns, rates of change) | Slopes in `forecast.js`/`tpf.js`; no recurring-pattern analysis | PARTIAL | `test/tpf.test.js` | P2 |
-| (330) | Predictive analytics incl. TPF and threshold-arrival estimate | `tpf.js` gives `eta_s`, status, confidence (P1, synthetic-tested, not wired); `forecast.js` live | PARTIAL | `test/tpf.test.js`, `test/tpf-eval.test.js` | P2 |
-| (335) | Adaptive control instructions from predictions | None. `server.js` `attachControls` only echoes app controls into `state` | MISSING | — | P2 |
-| (340) | Synchronization server ↔ device ↔ app | RTDB `state`/`forecast`/`controls`; legacy and v2 paths differ | PARTIAL | emulator suites | P2, P4 |
-| (345) | Dashboard service for the app | No server dashboard service; the app reads the database directly | PARTIAL | — | P3 |
-| (350) | User management (accounts, access, notification preferences) | Firebase Auth, profiles, owner/shared roles; notification preferences not stored | PARTIAL | `test/security.test.js`, `test/device_permissions_test.dart` | P3 |
-| (355) | Configuration management incl. environmental thresholds | P1: `backend/config/tpf-profiles.json` (home/classroom/office, **placeholders**) + `resolveThresholds`; no per-device storage/API | PARTIAL | `test/tpf.test.js` (profiles test) | P2, P3 |
-| (360) | Alert generation from measurements, predictions, device status | None | MISSING | — | P2 |
-| (365) | Database interface | `firebase.js`, `firestore.js`, RTDB access in `durable-telemetry.js` | DONE | emulator suites | — |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| (305) | Communication interface | `server.js` `createHttpServer`, `user-api.js` | DONE | devesh-service | `test/security.test.js`, emulator suites | — |
+| (310) | Device management | `device-security.js` (pairing, rename, remove); no firmware-version tracking; ESP1 has no fixed identity (contract §6) | PARTIAL | devesh-service; joint (identity) | `test/security.test.js` | P2, P4 |
+| (315) | Receive, validate, aggregate | v2: `telemetry-contract.js`. Legacy: `ingest-clean.js` (one sample per counter, out-of-range → null, warm-up zeros → null). No aggregation | PARTIAL | devesh-service | `test/telemetry.test.js`, `test/ingest-clean.test.js` | P2 |
+| (320) | Historical repository | `firestore.js` history (v2 only) | PARTIAL | devesh-service | `test/telemetry.test.js` | P2 |
+| (325) | Trend analysis | TPF slope/R²; no pattern mining | PARTIAL | devesh-service | `test/tpf.test.js` | P2 |
+| (330) | Predictive analytics incl. TPF | `tpf.js` (ETA, status, confidence), not wired | PARTIAL | devesh-service | `test/tpf.test.js`, `test/tpf-eval.test.js` | P2 |
+| (335) | Adaptive control instructions | `decision.js` `decide()` → fan/mist booleans in the contract §5 shape, with reasons; pure, writes nothing | PARTIAL | devesh-service | `test/decision.test.js` | P2 |
+| (340) | Synchronization | RTDB paths per contract; the app writes `controls` (update-only) | PARTIAL | joint | Contract; app tests | P2 |
+| (345) | Dashboard service | None; the app reads the database directly | PARTIAL | devesh-service | — | P3 |
+| (350) | User management | Firebase Auth, roles; notification preferences not stored | PARTIAL | devesh-service | `test/security.test.js` | P3 |
+| (355) | Configuration incl. thresholds | `config/tpf-profiles.json`: thresholds and decision settings, all **PLACEHOLDER**; resolved by `resolveThresholds` / `resolveDecisionConfig`; no per-device storage | PARTIAL | devesh-service | `test/tpf.test.js`, `test/decision.test.js` | P2, P3 |
+| (360) | Alert generation | `decision.js` emits `{type: "ventilate", eta_s, …}` for CO2 APPROACHING/EXCEEDED; not delivered | PARTIAL | devesh-service | `test/decision.test.js` (CO2) | P2 |
+| (365) | Database interface | `firebase.js`, `firestore.js` | DONE | devesh-service | emulator suites | — |
 
 ## App modules (FIG. 4)
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| (405) | Client application component | Flutter app (`lib/main.dart`, `HomeShell`) | DONE | `test/widget_test.dart`, `test/home_shell_test.dart` | — |
-| (410) | UI: navigation, input, user-authorized control via server | Screens and navigation; v2 control panel writes `controls`; legacy devices read-only (3D-App §12); no firmware consumes v2 controls | PARTIAL | `test/device_permissions_test.dart`, `test/legacy_controls_test.dart` | P3, P4 |
-| (415) | Visualization of measurements, history, trends, TPF, modes | Metric cards, `HistoryChart`, prototype forecast, legacy mode/fan/mist; no TPF/ETA view | PARTIAL | `test/legacy_telemetry_test.dart` | P3 |
-| (420) | Alerts and notifications | `NotificationService` (FCM client, local channel); toggles not persisted; no alerts received | PARTIAL | — | P2, P3 |
-| (425) | Configuration incl. thresholds and preferences | Pairing, rename, profile; no threshold/profile selection | PARTIAL | `test/device_permissions_test.dart` | P3 |
-| (430) | Device monitoring (status, sync, predictive info) | Online/Checking/Offline with legacy freshness; no TPF info | PARTIAL | `test/legacy_telemetry_test.dart` | P3 |
-| (435) | Communication with server/devices | `FirestoreDeviceRepository`, `DeviceApiClient` | DONE | `test/device_api_client_test.dart` | — |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| (405) | Client application | Flutter app | DONE | devesh-app | `test/widget_test.dart`, `test/home_shell_test.dart` | — |
+| (410) | UI incl. user-authorized control via server | Legacy ECO/POWER/SMART via `update()` (owner-only, POWER confirm, pending/confirm/timeout); v2 control panel unchanged | PARTIAL | devesh-app | `test/legacy_controls_test.dart` | P3 |
+| (415) | Visualization incl. TPF and modes | Metrics, history, prototype trend, mode and relays "as last commanded"; no TPF view | PARTIAL | devesh-app | app tests | P3 |
+| (420) | Alerts and notifications | FCM client only; no alerts delivered | PARTIAL | devesh-app; devesh-service | — | P2, P3 |
+| (425) | Configuration incl. thresholds | Pairing, rename, profile; no threshold/profile selection | PARTIAL | devesh-app | app tests | P3 |
+| (430) | Device monitoring | Online/Checking/Offline, warm-up zeros shown as "Warming up" | PARTIAL | devesh-app | `test/legacy_controls_test.dart` | P3 |
+| (435) | Communication | `FirestoreDeviceRepository`, `DeviceApiClient` | DONE | devesh-app | `test/device_api_client_test.dart` | — |
 
-## Environment-adaptive thresholds and other numerals
+## Environment-adaptive thresholds, security and other numerals
 
-| Ref | Requirement (paraphrase) | Current implementation | Status | Evidence | Phase |
-| --- | --- | --- | --- | --- | --- |
-| Environment-adaptive thresholds (deployment context) | Thresholds and responses adapt to the deployment environment (home, school, office, ...) | P1 profiles home/classroom/office for pm25/pm10/co2 warn/action, all **PLACEHOLDER, owner must confirm**; MQ135 uses its own 24 h baseline ratio; engine takes thresholds as input. No per-device profile selection yet | PARTIAL | `backend/config/tpf-profiles.json`; `test/tpf.test.js` | P2, P3 |
-| (266)–(270) | Five sensors covering PM, gas, CO2, temperature, humidity | Three modules cover those parameters (PMS, SCD4x, MQ135); MQ135 is raw uncalibrated ADC, never ppm | PARTIAL | 3D-A §4 | hardware |
-| (245) | Display shows status, modes, insights | Legacy ESP2 ILI9341 screens (AQI, mode); no predictive info on the display | PARTIAL | 3D-A §3 | P4 |
-| (285) | Local memory holds measurements, config, predictions | RAM only: TPF rings (128 samples/parameter, 288 MQ135 baseline points), `Outbox` 4 events; nothing persisted across reboot | PARTIAL | `test_tpf.py` (no-heap test) | P4 |
-| (294) + (265) | Mist interference with PM measurements is avoided | TPF excludes flagged samples; flag producer missing (see Claims 7–8) | PARTIAL | `mist_contaminated` vector | P4, hardware |
+| Ref | Requirement (paraphrase) | Current implementation | Status | Owner | Evidence | Phase |
+| --- | --- | --- | --- | --- | --- | --- |
+| Environment-adaptive thresholds | Thresholds and responses adapt to the deployment environment | Profiles home/classroom/office (pm25/pm10/co2 warn/action) plus decision settings with per-profile overrides; all **PLACEHOLDER, owner must confirm** | PARTIAL | devesh-service (engine); joint (values) | `test/tpf.test.js`, `test/decision.test.js` | P2, P3 |
+| Security gaps (contract §6) | Only the device and authorised users may write device data and controls | Production rules let any signed-in user write `sensors`/`state`/`status`/`controls` and grant themselves `device_access`. ESP1 signs in anonymously on every boot, so there is no fixed device identity. The app's owner gate does not fix the rules | MISSING | joint | Contract §6 | P2, P4 |
+| (266)–(270) | Sensors for PM, gas, CO2, temperature, humidity | PMS7003, SCD40, MQ135 (raw, uncalibrated, never ppm) | PARTIAL | dev1-firmware | Contract §1 | hardware |
+| (245) | Display shows status, modes, insights | ESP2 screens (AQI, mode) | PARTIAL | dev1-firmware | 3D-A §3 | P4 |
+| (285) | Local memory | RAM only on the device | PARTIAL | dev1-firmware | 3D-A | P4 |
+| (294) + (265) | Mist does not corrupt PM measurements | Service: `pm_contaminated` flag (mist ON + `settle_s`, PLACEHOLDER 120 s, not measured) and TPF exclusion; mist cycling in SMART. Firmware: none | PARTIAL | joint | `test/ingest-clean.test.js`, `test/decision.test.js` | P2, P4, hardware |
 
 ## Summary
 
-- **DONE: 4.** Server (305) and (365); app (405) and (435). All are software-only and none is
-  hardware-verified.
+- **DONE: 4**, all software-only: (305), (365), (405), (435).
 - **MISSING:**
-  - pre-emptive device action from TPF (Claim 1);
-  - mist/PM interval scheduling (Claim 8);
   - Balanced and Idle modes, and the named mode categories;
-  - post-purification re-evaluation (step 535);
-  - adaptive control (335) and alert generation (360).
-- **Everything else is PARTIAL.** The largest gaps are:
-  - wiring TPF into the server (P2) and the edge (P4);
-  - alerts;
-  - physical validation of every hardware-dependent row.
+  - the security gaps (contract §6).
+- **P1b moved these to PARTIAL:**
+  - claims 7–8 (server-side in SMART via `decision.js`; firmware-level is dev1's);
+  - pre-emptive action (Claim 1);
+  - step 535;
+  - adaptive control (335);
+  - alert generation (360).
+- **Largest remaining gaps:**
+  - P2 wiring to a shadow `forecast_shadow` path, then owner-approved `forecast`;
+  - dev1's staleness patch and device identity;
+  - real-data validation of every PLACEHOLDER value.

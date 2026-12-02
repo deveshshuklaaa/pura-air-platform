@@ -84,3 +84,18 @@ test('CLI: existing --input behaviour is unchanged; --tpf-synthetic validates --
     console.log = log;
   }
 });
+
+test('P1b actuation (synthetic): labelled synthetic-only; mist/PM separation and CO2 alerts behave as designed', () => {
+  const { evaluateActuationSynthetic } = require('../scripts/forecast-eval');
+  const r = evaluateActuationSynthetic({ seedsPerCase: 1 });
+  assert.equal(r.synthetic_only, true);
+  assert.match(r.note, /SYNTHETIC/); assert.match(r.note, /PLACEHOLDER/);
+  assert.deepEqual(Object.keys(r.by_family), ['dry_clean', 'dry_cooking', 'humid_cooking', 'co2_occupancy']);
+  const dry = r.by_family.dry_clean;
+  // Guard rails on invented data (not claims about real rooms):
+  assert.ok(dry.tpf_decision.mist_on_min > 0 && dry.tpf_decision.pm_samples_excluded > 0, 'dry air mists, mist PM excluded');
+  assert.ok(dry.reactive.fan_activations > dry.tpf_decision.fan_activations, 'mist-blind reactive fan chatters');
+  assert.equal(r.by_family.humid_cooking.tpf_decision.mist_on_min, 0);
+  assert.equal(r.by_family.co2_occupancy.tpf_decision.ventilate_alerts, 1);
+  assert.equal(r.by_family.co2_occupancy.reactive.ventilate_alerts, 0);
+});

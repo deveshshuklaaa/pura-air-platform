@@ -9,6 +9,9 @@
 // Algorithm (per parameter):
 //  0. Accept a sample only if t and value are finite, it is not flagged `invalid` or
 //     `mist_contaminated`, t <= now, and t is strictly greater than the previous accepted t.
+//     P1b (JS only, additive): PM samples (pm25/pm10) flagged `pm_contaminated` or `reboot_warmup`
+//     by ingest-clean.js are ignored too. The edge C++ engine (dev1) expresses this as
+//     kFlagMistContaminated; the shared vectors carry neither flag, so they are unaffected.
 //  1. History: the most recent MAX_WINDOW_SAMPLES accepted samples (the edge ring-buffer contents).
 //     Window: the part of the history with now - window_ms < t <= now.
 //  2. Smooth the whole history causally: trailing median of 3 (the first two outputs reuse the first
@@ -73,14 +76,22 @@ function resolveConfig(config = {}) {
   return cfg;
 }
 
-// Step 0. Samples: {t_ms, value, invalid?, mist_contaminated?}, in arrival order.
-function acceptSamples(samples, now) {
+// PM parameters affected by mist and PMS warm-up (P1b cleaning flags, ingest-clean.js).
+const PM_PARAMETERS = Object.freeze(['pm25', 'pm10']);
+
+// Step 0. Samples: {t_ms, value, invalid?, mist_contaminated?, pm_contaminated?, reboot_warmup?},
+// in arrival order. P1b (additive): for PM parameters, samples flagged `pm_contaminated` (mist on or
+// settling) or `reboot_warmup` (PMS warm-up after a reboot) are also ignored. Without those flags,
+// or for non-PM parameters, acceptance is exactly as in P1.
+function acceptSamples(samples, now, parameter = null) {
   if (!Array.isArray(samples)) throw new TypeError('samples must be an array');
+  const pm = PM_PARAMETERS.includes(parameter);
   const accepted = [];
   let lastT = -Infinity;
   for (const s of samples) {
     if (!s || !finite(s.t_ms) || !finite(s.value)) continue;
     if (s.invalid === true || s.mist_contaminated === true) continue;
+    if (pm && (s.pm_contaminated === true || s.reboot_warmup === true)) continue;
     if (s.t_ms > now || s.t_ms <= lastT) continue;
     accepted.push({ t: s.t_ms, v: s.value });
     lastT = s.t_ms;
@@ -161,7 +172,7 @@ function evaluateParameter({ parameter, samples, now, thresholds = null, config 
   if (!finite(now)) throw new TypeError('now must be a finite epoch-ms number');
   if (source !== 'server' && source !== 'edge') throw new RangeError('source must be server or edge');
   const cfg = resolveConfig(config);
-  const accepted = acceptSamples(samples, now);
+  const accepted = acceptSamples(samples, now, parameter);
   const experimental = parameter === 'mq135';
   let th = null;
   if (experimental) {
@@ -260,6 +271,6 @@ function resolveThresholds(profilesDoc, profileName, parameter) {
 
 module.exports = {
   DEFAULTS, PARAMETERS, STATUS, MAX_WINDOW_SAMPLES, MQ135_BASELINE_CAPACITY,
-  resolveConfig, acceptSamples, median3, smooth, regression, mq135Baseline, evaluateParameter,
+  PM_PARAMETERS, resolveConfig, acceptSamples, median3, smooth, regression, mq135Baseline, evaluateParameter,
   initialHysteresis, stepHysteresis, resolveThresholds,
 };

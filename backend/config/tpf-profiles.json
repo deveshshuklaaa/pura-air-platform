@@ -33,5 +33,29 @@
     "owner_must_confirm": true,
     "warn_ratio": 1.5,
     "action_ratio": 2.0
+  },
+  "decision": {
+    "status": "PLACEHOLDER - owner must confirm every value; used by backend/decision.js and backend/ingest-clean.js (P1b)",
+    "notes": [
+      "Fan and mist are ON/OFF relays. These settings drive the SMART-mode fan/mist booleans only; they are not written anywhere yet.",
+      "A profile may override any key under profiles.<name>.decision with the same {value, status} shape."
+    ],
+    "settings": {
+      "trigger_count": { "value": 3, "status": "PLACEHOLDER", "meaning": "consecutive PM APPROACHING/EXCEEDED evaluations before fan ON" },
+      "release_margin_fraction": { "value": 0.1, "status": "PLACEHOLDER", "meaning": "fan may release only below action * (1 - margin)" },
+      "release_hold_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "calm (below action - margin and not rising, see release_strict_slope) must hold this long before fan OFF" },
+      "min_on_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "minimum fan ON time" },
+      "min_off_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "minimum fan OFF time" },
+      "pm_insufficient_hold_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "keep the previous fan state this long when PM data is insufficient, then fan ON" },
+      "release_strict_slope": { "value": false, "status": "PLACEHOLDER", "meaning": "true = release only with slope <= 0 (literal P1b brief); false also accepts a slight rise that stays below action - margin over release_hold_s" },
+      "mq135_drives_fan": { "value": false, "status": "PLACEHOLDER", "meaning": "MQ135 (experimental, uncalibrated) may switch the fan" },
+      "rh_low": { "value": 40, "status": "PLACEHOLDER", "meaning": "%RH below which mist may start" },
+      "rh_high": { "value": 60, "status": "PLACEHOLDER", "meaning": "%RH at or above which mist is never on" },
+      "mist_max_on_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "longest continuous mist run" },
+      "settle_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "mist settle time; PM is contaminated this long after mist OFF (contract 4.5, not measured)" },
+      "pm_sense_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "mist-free PM sensing time after settling, before mist may run again" },
+      "pm_refill_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "after settling, time for TPF to refill clean PM samples; PM INSUFFICIENT_DATA within settle_s + pm_refill_s of a mist run does not start the fail-safe timer" },
+      "humidity_max_age_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "humidity older than this counts as missing (no mist)" }
+    }
   }
 }

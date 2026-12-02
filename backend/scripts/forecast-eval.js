@@ -7,7 +7,9 @@
 const fs = require('node:fs');
 const { buildForecast } = require('../forecast');
 const tpfEngine = require('../tpf');
-const { makeSeries, ramp } = require('./tpf-scenarios');
+const { makeSeries, ramp, prng } = require('./tpf-scenarios');
+const { cleanSamples, toTpfSamples } = require('../ingest-clean');
+const decisionPolicy = require('../decision');
 
 const MINUTE_MS = 60 * 1000;
 const DEFAULTS = Object.freeze({
@@ -313,6 +315,127 @@ function evaluateTpfSynthetic(options = {}) {
     by_case: [...new Set(scored.map((s) => `${s.family}: ${s.label}`))].map((key) => ({
       case: key, ...block(scored.filter((s) => `${s.family}: ${s.label}` === key)),
     })),
+    actuation: o.actuation === false ? null : evaluateActuationSynthetic({ seedsPerCase: o.seedsPerCase }),
+  };
+}
+
+// --- Phase P1b: closed-loop fan/mist actuation, SYNTHETIC ONLY ---
+//
+// Each step (10 s) the simulated unit reports {sensors, state} with the current relay states; the
+// policy under test then sets fan/mist for the next step. Measurement model (invented): mist ON, and
+// MIST_PHYSICAL_SETTLE_S after it, adds droplets that read as +200 ug/m3 PM2.5 (+260 PM10). The fan
+// does not change the truth (no room physics), so fan minutes measure policy behaviour only.
+const MIST_PHYSICAL_SETTLE_S = 90; // synthetic; the policy's settle_s (PLACEHOLDER 120) must cover it
+const STEP_S = 10;
+const T0_ACT = Date.UTC(2026, 0, 1);
+const PM_TH = { warn: 25, action: 35 }; // PLACEHOLDER profile values (home)
+const PM10_TH = { warn: 50, action: 100 };
+const CO2_TH = { warn: 1000, action: 1400 };
+
+function actuationScenarios(seedsPerCase = 5) {
+  const cooking = (m) => (m < 20 ? 10 : m < 37.5 ? 10 + (m - 20) * 4 : m < 47.5 ? 80 : 10 + 70 * Math.exp(-(m - 47.5) / 5));
+  const families = [
+    { family: 'dry_clean', label: 'PM2.5 10, RH 30%', pm: () => 10, rh: () => 30, co2: () => 600 },
+    { family: 'dry_cooking', label: 'PM2.5 spike to 80 (4 ug/m3/min), RH 30%', pm: cooking, rh: () => 30, co2: () => 600 },
+    { family: 'humid_cooking', label: 'PM2.5 spike to 80, RH 70%', pm: cooking, rh: () => 70, co2: () => 600 },
+    { family: 'co2_occupancy', label: 'CO2 600 -> 1600 (+25 ppm/min), PM2.5 10, RH 50%', pm: () => 10, rh: () => 50, co2: ramp(600, 10, 25, 1600) },
+  ];
+  const cases = [];
+  families.forEach((f, i) => {
+    for (let k = 1; k <= seedsPerCase; k += 1) cases.push({ ...f, seed: 5000 + 100 * i + k, durationMin: 60 });
+  });
+  return cases;
+}
+
+function simulateActuation(scenario, policy) {
+  const rand = prng(scenario.seed);
+  const events = [];
+  let fan = false;
+  let mist = false;
+  let mistOffAt = -Infinity;
+  let state = decisionPolicy.initialPolicyState();
+  let alerting = false;
+  const totals = { fan_on_min: 0, mist_on_min: 0, fan_activations: 0, ventilate_alerts: 0, pm_samples_excluded: 0, truth_pm25_exceed_min: 0 };
+  const steps = (scenario.durationMin * 60) / STEP_S;
+  for (let k = 0; k <= steps; k += 1) {
+    const sec = k * STEP_S;
+    const m = sec / 60;
+    const t = T0_ACT + sec * 1000;
+    const droplets = mist || sec - mistOffAt <= MIST_PHYSICAL_SETTLE_S;
+    const noise = () => rand() * 2 - 1;
+    const truthPm = scenario.pm(m);
+    const pm25 = Math.max(0, Math.round(truthPm + 1.5 * noise() + (droplets ? 200 : 0)));
+    const pm10 = Math.max(0, Math.round(truthPm * 1.4 + 2 * noise() + (droplets ? 260 : 0)));
+    const humidity = Math.round((scenario.rh(m) + 0.5 * noise()) * 10) / 10;
+    const co2 = Math.round(scenario.co2(m) + 8 * noise());
+    events.push({
+      received_at_ms: t,
+      sensors: { counter: k + 100, pm1: Math.round(pm25 * 0.7), pm25, pm10, co2, temperature: 26, humidity, mq135_raw: 1800 },
+      state: { fan, mist, mode: 'SMART' },
+    });
+    if (truthPm >= PM_TH.action) totals.truth_pm25_exceed_min += STEP_S / 60;
+
+    let nextFan;
+    let nextMist;
+    if (policy === 'tpf_decision') {
+      const { samples } = cleanSamples(events);
+      const outputs = {};
+      for (const [parameter, thresholds] of [['pm25', PM_TH], ['pm10', PM10_TH], ['co2', CO2_TH]]) {
+        outputs[parameter] = tpfEngine.evaluateParameter({ parameter, samples: toTpfSamples(samples, parameter), now: t, thresholds });
+      }
+      const r = decisionPolicy.decide(outputs, samples.at(-1), state, t, decisionPolicy.DEFAULTS);
+      state = r.nextPolicyState;
+      nextFan = r.fan;
+      nextMist = r.mist;
+      const alertNow = r.alerts.some((a) => a.type === 'ventilate');
+      if (alertNow && !alerting) totals.ventilate_alerts += 1;
+      alerting = alertNow;
+    } else {
+      // Reactive baseline: fan while the measured PM2.5 >= action; a plain humidifier mists whenever
+      // RH < rh_low and the fan is off. No mist/PM awareness, no CO2 alerts.
+      nextFan = pm25 >= PM_TH.action;
+      nextMist = !nextFan && humidity < decisionPolicy.DEFAULTS.rh_low;
+    }
+    if (nextFan && !fan) totals.fan_activations += 1;
+    if (mist && !nextMist) mistOffAt = sec;
+    fan = nextFan;
+    mist = nextMist;
+    if (fan) totals.fan_on_min += STEP_S / 60;
+    if (mist) totals.mist_on_min += STEP_S / 60;
+  }
+  if (policy === 'tpf_decision') {
+    totals.pm_samples_excluded = cleanSamples(events).samples.filter((x) => x.pm_contaminated || x.reboot_warmup).length;
+  }
+  return totals;
+}
+
+function evaluateActuationSynthetic({ seedsPerCase = 5 } = {}) {
+  const cases = actuationScenarios(seedsPerCase);
+  const policies = ['tpf_decision', 'reactive'];
+  const rows = cases.map((c) => ({ family: c.family, label: c.label, results: Object.fromEntries(policies.map((p) => [p, simulateActuation(c, p)])) }));
+  const sum = (list, key) => Math.round(list.reduce((a, r) => a + r[key], 0) * 100) / 100;
+  const summarize = (subset) => Object.fromEntries(policies.map((p) => {
+    const list = subset.map((r) => r.results[p]);
+    return [p, {
+      runs: list.length, fan_on_min: sum(list, 'fan_on_min'), mist_on_min: sum(list, 'mist_on_min'),
+      fan_activations: sum(list, 'fan_activations'), pm_samples_excluded: sum(list, 'pm_samples_excluded'),
+      ventilate_alerts: sum(list, 'ventilate_alerts'), truth_pm25_exceed_min: sum(list, 'truth_pm25_exceed_min'),
+    }];
+  }));
+  const families = [...new Set(rows.map((r) => r.family))];
+  return {
+    synthetic_only: true,
+    note: 'SYNTHETIC closed-loop simulation with an invented mist/PM measurement model and PLACEHOLDER '
+      + 'settings; the fan does not change the simulated air. Not evidence of real-world behaviour.',
+    definitions: {
+      step_s: STEP_S, minutes_per_run: 60, mist_physical_settle_s: MIST_PHYSICAL_SETTLE_S,
+      tpf_decision: 'ingest-clean.js -> tpf.js (pm25, pm10, co2) -> decision.js with default (PLACEHOLDER) settings',
+      reactive: 'fan while measured PM2.5 >= 35; mist whenever RH < 40% and fan off; no mist/PM separation',
+      pm_samples_excluded: 'clean samples flagged pm_contaminated or reboot_warmup (excluded from PM TPF)',
+      totals: 'summed over all runs of the family',
+    },
+    by_family: Object.fromEntries(families.map((f) => [f, { label: rows.find((r) => r.family === f).label, ...summarize(rows.filter((r) => r.family === f)) }])),
+    overall: summarize(rows),
   };
 }
 
@@ -383,4 +506,5 @@ module.exports = {
   buildForecastModel, defaultModels, errorMetrics, evaluate, parseCsv,
   TPF_EVAL_DEFAULTS, tpfActivations, reactiveActivations, scoreActivations, tpfSyntheticScenarios,
   summarizePolicy, evaluateTpfSynthetic, main,
+  actuationScenarios, simulateActuation, evaluateActuationSynthetic,
 };
