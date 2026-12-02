@@ -255,6 +255,28 @@ bool? legacySwitchState(dynamic value) => value is bool ? value : null;
 String legacySwitchLabel(bool? value) =>
     value == null ? 'Unknown' : (value ? 'ON' : 'OFF');
 
+/// Legacy `state.aqi` is accepted only when it is an integer 0..500
+/// (US-EPA scale, instantaneous on ESP1). Anything else becomes null
+/// ("Unavailable").
+int? legacyDeviceAqi(dynamic value) {
+  if (value is! num || !value.isFinite || value % 1 != 0) return null;
+  if (value < 0 || value > 500) return null;
+  return value.toInt();
+}
+
+/// Display-only rounding for legacy metrics:
+/// CO2 0 dp, humidity 0 dp, temperature 1 dp, PM integers.
+String formatLegacyMeasurement(String key, num? value, String unit) {
+  if (value == null) return 'Unavailable';
+  final String text = switch (key) {
+    'co2' || 'humidity' => value.toStringAsFixed(0),
+    'temperature' => value.toStringAsFixed(1),
+    'pm1' || 'pm25' || 'pm10' => value.round().toString(),
+    _ => value.toString().replaceFirst(RegExp(r'\.0$'), ''),
+  };
+  return unit.isEmpty ? text : '$text $unit';
+}
+
 // --- Warm-up zeros after a reboot (contract §4.3) ---
 
 /// PM values of exactly 0 within this long of an observed reset are treated as

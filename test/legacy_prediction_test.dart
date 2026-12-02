@@ -199,6 +199,82 @@ void main() {
       expect(find.byKey(const Key('forecast-10')), findsNothing);
       expect(find.byKey(const Key('prediction-reason')), findsNothing);
     });
+
+    testWidgets('SMART mode with offline or missing forecast shows fan-not-controlled note', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 3000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // Case 1: SMART mode with stale forecast (> 90s)
+      final stale = makeLegacyDevice(
+        state: legacyState(mode: 'SMART'),
+        forecast: {
+          'calculated_at': now.subtract(const Duration(minutes: 3)).millisecondsSinceEpoch,
+          'reason': 'PM clear',
+        },
+      );
+      await tester.pumpWidget(harness(stale));
+      await tester.pumpAndSettle();
+      expect(find.text('Prediction offline (last update 3m ago)'), findsOneWidget);
+      expect(find.text('SMART mode, prediction offline: fan not being controlled'), findsOneWidget);
+      expect(find.text('Fan controlled by prediction'), findsNothing);
+
+      // Case 2: SMART mode with missing/Feb-2026 actuator-only forecast (no prediction)
+      await tester.pumpWidget(const SizedBox.shrink());
+      final missing = makeLegacyDevice(
+        state: legacyState(mode: 'SMART'),
+        forecast: null,
+      );
+      await tester.pumpWidget(harness(missing));
+      await tester.pumpAndSettle();
+      expect(find.text('Prediction'), findsOneWidget);
+      expect(find.text('Prediction offline'), findsOneWidget);
+      expect(find.text('SMART mode, prediction offline: fan not being controlled'), findsOneWidget);
+      expect(find.text('Fan controlled by prediction'), findsNothing);
+    });
+
+    testWidgets('display rounding (legacy only, display only) and Device AQI card', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 3000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final fractional = makeLegacyDevice(
+        state: legacyState(extra: {
+          'aqi': 123,
+          'co2': 642.7,
+          'humidity': 48.6,
+          'temperature': 27.0,
+          'pm1': 7.6,
+          'pm25': 19.6,
+          'pm10': 44.2,
+        }),
+      );
+      // Display-only: snapshot keeps exact raw numbers.
+      expect(fractional.snapshot.co2, 642.7);
+      expect(fractional.snapshot.pm25Avg, 19.6);
+      expect(fractional.snapshot.aqi, 123);
+
+      await tester.pumpWidget(harness(fractional));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Device AQI (US-EPA scale, instantaneous)'), findsOneWidget);
+      expect(find.text('PURA particulate indicator (prototype)'), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const Key('particulate-indicator'))).data, '123');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-co2'))).data, '643 ppm');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-humidity'))).data, '49 %');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-temperature'))).data, '27.0 °C');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-pm1'))).data, '8 µg/m³');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-pm25'))).data, '20 µg/m³');
+      expect(tester.widget<Text>(find.byKey(const Key('metric-pm10'))).data, '44 µg/m³');
+
+      // Invalid/non-integer/out-of-range state.aqi shows Unavailable.
+      for (final badAqi in [null, -1, 501, 67.5, '67']) {
+        final bad = makeLegacyDevice(state: legacyState(extra: {'aqi': badAqi}));
+        expect(bad.snapshot.aqi, isNull, reason: 'aqi=$badAqi');
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(harness(makeLegacyDevice(state: legacyState(extra: {'aqi': 501}))));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(find.byKey(const Key('particulate-indicator'))).data, 'Unavailable');
+    });
   });
 
   group('notification de-duplication', () {

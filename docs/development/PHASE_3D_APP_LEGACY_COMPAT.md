@@ -416,10 +416,17 @@ Legacy devices only (`telemetry v2` mapping, dashboard and control panel remain 
 - **90 s freshness.** `isFreshAt(now)` requires `calculated_at` within 90 s of phone time; otherwise
   the dashboard card shows `"Prediction offline (last update Xm ago)"`.
 - **Dashboard `"Prediction"` card (`_LegacyPredictionCard` in `lib/screens/device_dashboard_screen.dart`).**
-  Shows per-parameter status chips (`CLEAR`, `APPROACHING`, `EXCEEDED`, `NO_DATA`), `"reaches limit in ~N min"`
-  when `APPROACHING`, `"Above limit"` when `EXCEEDED`, the `reason`, `"Prototype trend estimate"` for
-  `aqi_10min`/`aqi_30min`, and `"Fan controlled by prediction"` when `mode == SMART` or
-  `"Prediction advisory only (mode: X)"` otherwise.
+  Always shown on the legacy dashboard. When `mode == SMART` and prediction is fresh, displays
+  `"Fan controlled by prediction"`; when `mode == SMART` and prediction is NOT fresh (or missing),
+  displays `"SMART mode, prediction offline: fan not being controlled"`; otherwise displays
+  `"Prediction advisory only (mode: X)"`. Shows per-parameter status chips (`CLEAR`, `APPROACHING`,
+  `EXCEEDED`, `NO_DATA`), `"reaches limit in ~N min"` when `APPROACHING`, `"Above limit"` when
+  `EXCEEDED`, the `reason`, and `"Prototype trend estimate"` for `aqi_10min`/`aqi_30min`.
+- **Display rounding and Device AQI (`lib/models/legacy_telemetry.dart`, `lib/widgets/aqi_indicator.dart`).**
+  Legacy display formatting (`formatLegacyMeasurement`, display-only) rounds CO2 to 0 dp, humidity
+  to 0 dp, temperature to 1 dp, and PM1/PM2.5/PM10 to integers. The legacy indicator card displays
+  `state.aqi` when it is an integer 0–500 (labelled `"Device AQI (US-EPA scale, instantaneous)"`),
+  else `"Unavailable"` (superseding the §7 `"Unavailable"` note for legacy `aqi`).
 - **Local notifications (`LegacyPredictionAlertTracker` + `NotificationService.showAlert` wired in `HomeShell`).**
   Emits Android local notifications when a parameter newly becomes `APPROACHING` or `EXCEEDED` and for
   `"ventilate"` (`CO2_VENTILATE`), de-duplicated per parameter/state for 15 min and suppressed when prediction is stale.

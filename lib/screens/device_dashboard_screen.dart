@@ -138,7 +138,7 @@ class _LegacyDashboard extends StatelessWidget {
             ? legacyCheckSensorLabel
             : (s.legacyWarmingUp.contains(key)
                 ? legacyWarmingUpLabel
-                : measurementLabel(value, unit));
+                : formatLegacyMeasurement(key, value, unit));
     return ListView(padding: const EdgeInsets.all(16), children: [
       const Text(
           'Legacy firmware — the device sends no clock time; '
@@ -188,20 +188,7 @@ class _LegacyDashboard extends StatelessWidget {
           snapshot: s,
           padded: false,
           note: "Change the mode on the Control tab or with the unit's buttons."),
-      if (s.legacyPrediction != null)
-        _LegacyPredictionCard(snapshot: s, prediction: s.legacyPrediction!)
-      else if (s.forecast10 != null || s.forecast30 != null) ...[
-        const SectionHeader(title: 'Prototype trend estimate'),
-        if (s.forecast10 != null)
-          Text('10-minute prototype trend estimate: ${s.forecast10}',
-              key: const Key('forecast-10')),
-        if (s.forecast30 != null)
-          Text('30-minute prototype trend estimate: ${s.forecast30}',
-              key: const Key('forecast-30')),
-        if (s.forecastAt != null)
-          Text('Estimate calculated: '
-              '${s.forecastAt!.toLocal().toIso8601String()}'),
-      ],
+      _LegacyPredictionCard(snapshot: s, prediction: s.legacyPrediction),
       const SectionHeader(title: 'Measured PM2.5 history'),
       history.when(
           data: (rows) => rows.isEmpty
@@ -226,7 +213,7 @@ class _LegacyDashboard extends StatelessWidget {
 
 class _LegacyPredictionCard extends StatelessWidget {
   final DeviceSnapshot snapshot;
-  final LegacyPrediction prediction;
+  final LegacyPrediction? prediction;
 
   const _LegacyPredictionCard(
       {required this.snapshot, required this.prediction});
@@ -249,10 +236,14 @@ class _LegacyPredictionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final modeLabel = snapshot.legacyMode ?? 'Unknown';
+    final fresh = snapshot.predictionFresh;
     final modeNote = modeLabel == 'SMART'
-        ? 'Fan controlled by prediction'
+        ? (fresh
+            ? 'Fan controlled by prediction'
+            : 'SMART mode, prediction offline: fan not being controlled')
         : 'Prediction advisory only (mode: $modeLabel)';
     final offlineMins = snapshot.predictionOfflineMinutes;
+    final p = prediction;
 
     return Card(
       key: const Key('legacy-prediction-card'),
@@ -264,20 +255,22 @@ class _LegacyPredictionCard extends StatelessWidget {
           children: [
             Text('Prediction', style: theme.textTheme.titleMedium),
             const SizedBox(height: 6),
-            if (!snapshot.predictionFresh && offlineMins != null)
+            if (!fresh)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
                 child: Text(
-                  'Prediction offline (last update ${offlineMins}m ago)',
+                  offlineMins != null
+                      ? 'Prediction offline (last update ${offlineMins}m ago)'
+                      : 'Prediction offline',
                   key: const Key('prediction-offline'),
                   style: TextStyle(color: theme.colorScheme.error),
                 ),
               ),
             Text(modeNote, key: const Key('prediction-mode-note')),
-            if (prediction.tpf.isNotEmpty) ...[
+            if (p != null && p.tpf.isNotEmpty) ...[
               const SizedBox(height: 10),
               for (final param in legacyTpfParameters)
-                if (prediction.tpf[param] != null)
+                if (p.tpf[param] != null)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 3),
                     child: Row(
@@ -289,26 +282,25 @@ class _LegacyPredictionCard extends StatelessWidget {
                         ),
                         Chip(
                           key: Key('tpf-chip-$param'),
-                          label: Text(prediction.tpf[param]!.status),
+                          label: Text(p.tpf[param]!.status),
                           visualDensity: VisualDensity.compact,
                           backgroundColor:
-                              _statusColor(prediction.tpf[param]!.status)
+                              _statusColor(p.tpf[param]!.status)
                                   .withValues(alpha: 0.15),
                           side: BorderSide(
-                              color:
-                                  _statusColor(prediction.tpf[param]!.status)),
+                              color: _statusColor(p.tpf[param]!.status)),
                         ),
                         const SizedBox(width: 8),
-                        if (prediction.tpf[param]!.status == 'APPROACHING' &&
-                            prediction.tpf[param]!.etaMinutes != null)
+                        if (p.tpf[param]!.status == 'APPROACHING' &&
+                            p.tpf[param]!.etaMinutes != null)
                           Expanded(
                             child: Text(
                               'reaches limit in '
-                              '~${prediction.tpf[param]!.etaMinutes} min',
+                              '~${p.tpf[param]!.etaMinutes} min',
                               key: Key('tpf-detail-$param'),
                             ),
                           )
-                        else if (prediction.tpf[param]!.status == 'EXCEEDED')
+                        else if (p.tpf[param]!.status == 'EXCEEDED')
                           Expanded(
                             child: Text(
                               'Above limit',
@@ -319,9 +311,9 @@ class _LegacyPredictionCard extends StatelessWidget {
                     ),
                   ),
             ],
-            if (prediction.reason != null) ...[
+            if (p?.reason != null) ...[
               const SizedBox(height: 8),
-              Text(prediction.reason!, key: const Key('prediction-reason')),
+              Text(p!.reason!, key: const Key('prediction-reason')),
             ],
             if (snapshot.forecast10 != null || snapshot.forecast30 != null) ...[
               const SizedBox(height: 10),

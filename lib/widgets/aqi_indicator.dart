@@ -11,13 +11,16 @@ class AQIIndicator extends StatelessWidget {
           padding: const EdgeInsets.all(20),
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('PURA particulate indicator (prototype)'),
+            Text(snapshot.isLegacy
+                ? 'Device AQI (US-EPA scale, instantaneous)'
+                : 'PURA particulate indicator (prototype)'),
             Text(snapshot.aqi?.toString() ?? 'Unavailable',
                 key: const Key('particulate-indicator'),
                 style: Theme.of(context)
                     .textTheme
                     .displaySmall
                     ?.copyWith(color: aqiColor(snapshot.aqi))),
-            const Text('Instantaneous particulate estimate — not official AQI'),
+            if (!snapshot.isLegacy)
+              const Text('Instantaneous particulate estimate — not official AQI'),
           ])));
 }

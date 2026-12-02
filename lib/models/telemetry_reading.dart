@@ -186,6 +186,7 @@ Device _mapLegacyDevice(
       'temperature',
       measurement(state['temperature'], min: -40, max: 85),
       scdWarm('temperature'));
+  final aqi = legacyDeviceAqi(state['aqi']);
   return Device(
       deviceId: deviceId,
       name:
@@ -199,8 +200,8 @@ Device _mapLegacyDevice(
           pm25Avg: pm25,
           pm10: pm10,
           mq135Raw: mq135Counts(state['mq135_raw'] ?? sensors?['mq135_raw']),
-          aqi: null,
-          aqiCategory: 'Unavailable',
+          aqi: aqi,
+          aqiCategory: aqi == null ? 'Unavailable' : 'Device AQI (US-EPA)',
           aqiTrend: null,
           gasIndex: measurement(state['gas_index'], max: 1000),
           // v2 control fields are inert for legacy (never shown or written; the

@@ -247,8 +247,8 @@ void main() {
       expect(device.snapshot.pm25Avg, v2State['pm25']);
       expect(device.snapshot.pm10, v2State['pm10']);
       expect(device.snapshot.mq135Raw, v2State['mq135_raw']);
-      expect(device.snapshot.aqi, isNull,
-          reason: 'legacy firmware AQI stays unavailable, as before');
+      expect(device.snapshot.aqi, v2State['aqi'],
+          reason: 'legacy device AQI maps integer 0..500 from state.aqi');
     });
     test('fresh uses app receipt time; errors and staleness are offline', () {
       final tracker = trackerAfter(3);
@@ -411,7 +411,9 @@ void main() {
           findsOneWidget);
       expect(find.text('30-minute prototype trend estimate: 74'),
           findsOneWidget);
-      expect(find.textContaining('fan', findRichText: true), findsNothing);
+      expect(find.text('SMART mode, prediction offline: fan not being controlled'),
+          findsOneWidget);
+      expect(find.text('Fan controlled by prediction'), findsNothing);
       expect(find.textContaining('mist', findRichText: true), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
