@@ -16,6 +16,10 @@ class UnavailableDeviceRepository implements DeviceRepository {
           required bool mist}) =>
       _unavailable<void>();
   @override
+  Future<void> setLegacyMode(
+          {required String deviceId, required String mode}) =>
+      _unavailable<void>();
+  @override
   Future<bool> validateDeviceId(String deviceId) => _unavailable<bool>();
   @override
   Future<void> addDevice({required String deviceId, required String name}) =>

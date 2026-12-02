@@ -9,22 +9,27 @@ import '../models/legacy_telemetry.dart';
 import '../services/device_api_client.dart';
 import '../models/telemetry_reading.dart';
 import 'device_repository.dart';
+import 'legacy_mode_writer.dart';
 
 class FirestoreDeviceRepository implements DeviceRepository {
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
   final FirebaseDatabase _database;
   final DeviceApiClient _api;
+  final RtdbUpdater _legacyControls;
 
   FirestoreDeviceRepository({
     FirebaseAuth? auth,
     FirebaseFirestore? firestore,
     FirebaseDatabase? database,
     DeviceApiClient? api,
+    RtdbUpdater? legacyControls,
   })  : _auth = auth ?? FirebaseAuth.instance,
         _firestore = firestore ?? FirebaseFirestore.instance,
         _database = database ?? FirebaseDatabase.instance,
-        _api = api ?? DeviceApiClient();
+        _api = api ?? DeviceApiClient(),
+        _legacyControls = legacyControls ??
+            FirebaseRtdbUpdater(database ?? FirebaseDatabase.instance);
 
   @override
   Stream<List<Device>> watchDevices() {
@@ -231,6 +236,31 @@ class FirestoreDeviceRepository implements DeviceRepository {
       'mist': mist,
       'updated_at': ServerValue.timestamp,
     });
+  }
+
+  /// Legacy ESP1 mode command (PURA_AIR_RTDB_CONTRACT.md §2). Same owner gate
+  /// as [updateControls]; the write itself is a merge `update()` of exactly
+  /// mode / source / updated_at, never a `set()` of the controls node.
+  @override
+  Future<void> setLegacyMode({
+    required String deviceId,
+    required String mode,
+  }) async {
+    legacyModeCommand(mode); // reject invalid modes before any I/O
+    final user = _auth.currentUser;
+    if (user == null) {
+      throw StateError('Not signed in');
+    }
+    final membership = await _firestore
+        .collection('users')
+        .doc(user.uid)
+        .collection('devices')
+        .doc(deviceId)
+        .get();
+    if (user.isAnonymous || membership.data()?['role'] != 'owner') {
+      throw const DeviceApiException('owner_required', 403);
+    }
+    await writeLegacyMode(_legacyControls, deviceId, mode);
   }
 
   @override

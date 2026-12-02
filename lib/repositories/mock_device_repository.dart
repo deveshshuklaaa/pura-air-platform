@@ -42,6 +42,15 @@ class MockDeviceRepository implements DeviceRepository {
   }
 
   @override
+  Future<void> setLegacyMode({
+    required String deviceId,
+    required String mode,
+  }) async {
+    // Mock devices are telemetry v2; there is no legacy controls node.
+    throw UnsupportedError('Mock devices have no legacy controls');
+  }
+
+  @override
   Future<bool> validateDeviceId(String deviceId) async {
     if (deviceId.isEmpty) return false;
     if (_devices.any((device) => device.deviceId == deviceId)) return true;

@@ -6,6 +6,7 @@ import '../models/legacy_telemetry.dart';
 import '../state/device_state.dart';
 import '../repositories/device_repository.dart';
 import '../widgets/control_panel.dart';
+import '../widgets/legacy_mode_controls.dart';
 import '../widgets/section_header.dart';
 
 class ControlPanelScreen extends ConsumerStatefulWidget {
@@ -35,11 +36,24 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
       return const Center(child: Text('No device selected.'));
     }
     if (device.snapshot.isLegacy) {
-      // Legacy ESP1 firmware does not read devices/<id>/controls: no control
-      // widget and no write path is built. Forget the synced device so a later
-      // telemetry v2 snapshot re-syncs the control values before rendering.
+      // Flashed legacy ESP1 (PURA_AIR_RTDB_CONTRACT.md): mode-only commands via
+      // setLegacyMode; the v2 ControlPanel (fan level, mist toggle) is never
+      // built. Forget the synced device so a later telemetry v2 snapshot
+      // re-syncs the v2 control values before rendering.
       _lastDeviceId = null;
-      return LegacyUnitState(snapshot: device.snapshot);
+      return ListView(padding: const EdgeInsets.all(16), children: [
+        LegacyUnitState(snapshot: device.snapshot, padded: false),
+        const SizedBox(height: 8),
+        if (device.canControl)
+          LegacyModeControls(
+            deviceId: device.deviceId,
+            reportedMode: device.snapshot.legacyMode ?? 'Unknown',
+            repository: repo,
+          )
+        else
+          const Text(legacySharedReadOnlyMessage,
+              key: Key('legacy-shared-read-only')),
+      ]);
     }
     if (!device.canControl) {
       return const Center(
@@ -77,7 +91,7 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
   }
 
   Future<void> _persistControls(DeviceRepository repo, String deviceId) async {
-    // Defence in depth: never write controls for legacy firmware.
+    // Defence in depth: never write v2 controls for legacy firmware.
     final current = ref.read(selectedDeviceProvider);
     if (current?.deviceId == deviceId && current!.snapshot.isLegacy) return;
     try {
@@ -110,20 +124,28 @@ class _ControlPanelScreenState extends ConsumerState<ControlPanelScreen> {
 
 /// Read-only state of a legacy ESP1 unit, as reported by its firmware.
 /// Contains no interactive control. Used by the Control tab and the legacy
-/// dashboard.
+/// dashboard. Fan/mist are ESP1's last commanded relay states, not an
+/// electrical confirmation.
 class LegacyUnitState extends StatelessWidget {
   final DeviceSnapshot snapshot;
   final bool padded;
+
+  /// Optional line under the header (the dashboard points to the Control tab).
+  final String? note;
   const LegacyUnitState(
-      {super.key, required this.snapshot, this.padded = true});
+      {super.key, required this.snapshot, this.padded = true, this.note});
 
   @override
   Widget build(BuildContext context) {
     final s = snapshot;
     final rows = [
       ('Mode', s.legacyMode ?? 'Unknown', 'legacy-mode'),
-      ('Fan', legacySwitchLabel(s.legacyFan), 'legacy-fan'),
-      ('Mist', legacySwitchLabel(s.legacyMist), 'legacy-mist'),
+      ('Fan (as last commanded)', legacySwitchLabel(s.legacyFan), 'legacy-fan'),
+      (
+        'Mist (as last commanded)',
+        legacySwitchLabel(s.legacyMist),
+        'legacy-mist'
+      ),
     ];
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -132,9 +154,7 @@ class LegacyUnitState extends StatelessWidget {
           title: 'Unit state',
           subtitle: 'Reported by the unit (read-only)',
         ),
-        const Text(legacyControlsUnavailableMessage,
-            key: Key('legacy-controls-unavailable')),
-        const SizedBox(height: 8),
+        if (note != null) Text(note!, key: const Key('legacy-unit-note')),
         for (final (label, value, key) in rows)
           ListTile(
             dense: true,

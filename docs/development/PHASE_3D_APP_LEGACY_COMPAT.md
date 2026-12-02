@@ -196,6 +196,10 @@ left untouched and are not covered by the evidence above.
 
 ## 12. Fix: legacy devices are read-only in the app
 
+> **Superseded by §13 (2 Dec 2026).** The flashed-firmware contract shows that ESP1 *does* read
+> `controls/mode`. Legacy devices now get mode-only controls. The display rules below (IDEAL
+> accepted, fan/mist 1/0 accepted) are replaced by §13. The tests listed here were rewritten.
+
 ### Problem
 
 `_mapLegacyDevice` copied the v2 control expressions. It turned any mode except `MANUAL` into
@@ -275,3 +279,129 @@ read that protocol, and since §3 the device can look **Online** while this happ
   above. The values are source-derived; no production payload has been read.
 - `devices/<id>/controls` may already hold old writes from before this fix. Legacy ESP1 ignores
   them, and they were not read or cleaned (no production access by rule).
+
+## 13. Legacy mode controls per the flashed-firmware contract (2 Dec 2026)
+
+Authority: `docs/development/PURA_AIR_RTDB_CONTRACT.md`, derived from the source of the
+owner-confirmed flashed build, not observed on the device. No run against production. The v2
+mapping, the v2 `ControlPanel`, `updateControls`, rules, backend and firmware are unchanged.
+
+### Display (legacy only)
+- **Mode** is the raw `state.mode` when it is exactly `ECO`, `POWER` or `SMART`. Anything else is
+  **Unknown**, including `IDEAL` (older build only), `AUTO`/`MANUAL`, other casing and
+  non-strings.
+- **Fan and mist** are ON/OFF only from JSON booleans `state.fan` / `state.mist`. 1/0, strings and
+  absent values are **Unknown**. They are labelled **"Fan (as last commanded)"** and **"Mist (as
+  last commanded)"**, because they are ESP1's belief (contract §1), not an electrical
+  confirmation.
+- **No fan level and no mist toggle** for legacy devices: there is no cloud command for them
+  (contract §2). The v2 control fields stay inert placeholders (`fanLevel` 0, `mist` false) that
+  are never shown or written.
+- The Control tab and the dashboard show this read-only "Unit state". The dashboard adds "Change
+  the mode on the Control tab or with the unit's buttons."
+
+### Control (owners only)
+- **Buttons.** ECO / POWER / SMART, each with a one-line explanation from contract §3:
+  - ECO: "Fan ON, mist OFF."
+  - POWER: "Fan ON, mist ON."
+  - SMART: "Fan and mist follow the cloud forecast; without one they keep their last state."
+- **Current mode.** The button for the currently reported mode is disabled. With Unknown, all
+  three are enabled.
+- **Write.** `DeviceRepository.setLegacyMode` → `writeLegacyMode`
+  (`lib/repositories/legacy_mode_writer.dart`):
+  - Writes `update()` at `devices/<id>/controls` with exactly
+    `{mode, source: "app", updated_at: ServerValue.timestamp}`.
+  - The write seam `RtdbUpdater` exposes only `update`, so the legacy path cannot `set()` the node.
+  - `legacyModeCommand` throws for any mode other than ECO/POWER/SMART before any I/O. The device
+    id must match the backend `identifier()` pattern.
+- **Owner gate.** `FirestoreDeviceRepository.setLegacyMode` applies the same owner gate as
+  `updateControls`: signed in, not anonymous, membership role `owner`. Shared members see the state
+  and "Shared access is read-only. Only the owner can change the mode." The production rules
+  (contract §6) would accept any signed-in user; this gate is app policy.
+- **POWER** (mist ON) needs a confirmation dialog ("Switch to POWER?"). Cancel sends nothing.
+- **Pending state.**
+  - After a tap, the screen shows "Sending… (MODE)" and the buttons are disabled until `state.mode`
+    equals the requested mode. Then it shows "Confirmed: device reports MODE".
+  - After 15 s unconfirmed, it shows "Not confirmed by device yet (requested MODE)" and the buttons
+    re-enable. There is **no automatic retry**. A later device confirmation still resolves it.
+- **Errors.** Write errors clear the pending state and are shown plainly. For example,
+  `permission-denied` becomes "Mode not sent: permission denied by the database rules", and the
+  owner gate becomes "only the device owner can change the mode".
+
+### Warm-up zeros (contract §4.3)
+`LegacyFreshnessTracker` now records resets. All times are on the client clock.
+
+- **What counts as a reset.** A drop of `sensors.counter` or `state.last_updated` is a reset at its
+  receipt time. If the app attaches shortly after boot, the first-seen value also counts as a
+  reset, back-dated:
+  - counter ≤ 8 (≤ 40 s of 5 s uploads): reset at receipt − (counter − 1) × 5 s;
+  - uptime < 40 s: reset at receipt − uptime.
+- **PM.** PM1/PM2.5/PM10 exactly 0 within **40 s** of the last reset is shown as **"Warming up"**
+  (value null). A non-zero PM in that window is a reading, and after 40 s a zero is a reading.
+- **SCD fields.** `co2` / `temperature` / `humidity` of exactly 0.0 are shown as "Warming up"
+  until that field's first non-zero value after the reset, from `/state` or `/sensors`.
+- **No reset seen.** Without an observed reset, zeros are shown as values, as before.
+
+### Forecast
+The section is unchanged (§5 gating). Forecast `fan`/`mist` are still never read or displayed.
+
+### Tests (`test/legacy_controls_test.dart`, rewritten: 22 tests)
+- **Display mapping:** raw modes, with IDEAL/AUTO/MANUAL/casing as Unknown; bool-only fan/mist;
+  `fan_level` ignored; v2 control mapping still equals the original expressions.
+- **Write path:**
+  - The payload is exactly `{mode, source: "app", updated_at: {".sv": "timestamp"}}`.
+  - The fake `RtdbUpdater` records one `update` at `devices/TEST-001/controls` with exactly those
+    3 keys.
+  - Invalid modes (AUTO, MANUAL, IDEAL, eco, "ECO ", "", OFF) and invalid ids produce **no write**.
+  - Source guard: `legacy_mode_writer.dart` and the body of `setLegacyMode` contain no `.set(`.
+- **Warm-up:** tracker reset/PM window/SCD first-non-zero; attach-after-boot back-dating; mapping
+  (zeros → warm-up, non-zero PM kept, PM zero after 41 s is a value, no reset → values); the
+  dashboard shows "Warming up".
+- **Control tab** (fake repository recording `setLegacyMode` and `updateControls`):
+  - Owner: three buttons and explanations, no v2 widgets, current mode disabled.
+  - A tap writes one mode and never calls `updateControls`.
+  - Pending → confirmed (still Sending while the device reports SMART).
+  - Pending → "Not confirmed" at exactly 15 s (still Sending at 14 s), no retry after 2 more
+    minutes, late confirmation resolves it.
+  - POWER: cancel sends nothing, confirm sends POWER.
+  - `permission-denied` is shown plainly.
+  - Shared member: no buttons, no writes.
+  - Unknown mode/relays.
+  - v2 → legacy → v2 on one screen: the v2 slider and `updateControls` still work.
+  - `HomeShell`: no v2 controls on any tab.
+- **Mutation checks:** a 16 s timeout fails the timeout test; `source: "device"` fails the
+  payload test. Both files were restored.
+- **Not covered:** `FirestoreDeviceRepository.setLegacyMode` against real Firebase or emulator
+  objects (owner gate plus `FirebaseRtdbUpdater`); it is covered only by the source guard and the
+  writer tests.
+
+| Command | Result |
+| --- | --- |
+| `flutter analyze --no-pub` | `No issues found! (ran in 17.5s)` |
+| `flutter test --no-pub` | `+71: All tests passed!` (the original 49 unchanged and passing, `+49` when run alone; plus 22 in `legacy_controls_test.dart`, which replaced the 10 from §12) |
+
+### Files (§13)
+Modified:
+- `lib/models/legacy_telemetry.dart`, `lib/models/device_snapshot.dart` (`legacyWarmingUp`),
+  `lib/models/telemetry_reading.dart` (legacy branch only)
+- `lib/repositories/device_repository.dart` (CRLF kept), `firestore_device_repository.dart`,
+  `mock_device_repository.dart` (CRLF kept, throws `UnsupportedError`),
+  `unavailable_device_repository.dart`
+- `lib/screens/control_panel_screen.dart` (CRLF kept), `lib/screens/device_dashboard_screen.dart`
+- `test/legacy_controls_test.dart`, this file
+
+New: `lib/repositories/legacy_mode_writer.dart`, `lib/widgets/legacy_mode_controls.dart`.
+
+### Still open
+- **Live check against `TEST-001`.** Confirm that a mode tap changes `state.mode` (and ESP2) within
+  15 s. Not done: no production access by rule.
+- **Old children under `controls`.** Earlier app versions wrote `devices/<id>/controls` with
+  `set({mode: AUTO|MANUAL, fan_level, mist})`. If those children are still there, it is unverified
+  whether the production `controls` validation (contract §6) rejects a merge `update()` next to
+  them. Not read or cleaned.
+- **Who can write `controls`.** Any signed-in user, including anonymous users with the public API
+  key, can write `controls` under the production rules (contract §6). The app's owner gate does not
+  change that; the fix is the joint device-identity/rules change.
+- **SCD warm-up indicator.** An SCD field that never reports non-zero after a reset stays "Warming
+  up" indefinitely, which would hide a dead sensor. The 40 s PM window is from the contract; the
+  real PMS warm-up was not measured.

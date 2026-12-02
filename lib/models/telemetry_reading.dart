@@ -148,6 +148,33 @@ Device _mapLegacyDevice(
   final changedAt =
       freshness == LegacyFreshness.checking ? null : tracker?.lastChangeAt;
   final trend = legacyForecast(forecast, now);
+
+  // Contract §4.3: zeros right after a reboot are warm-up placeholders, not
+  // readings. PM == 0 within 40 s of the observed reset; SCD 0.0 until the
+  // field's first non-zero value after it.
+  final warming = <String>{};
+  double? reading(String key, double? value, bool warmingUp) {
+    if (value == 0 && warmingUp) {
+      warming.add(key);
+      return null;
+    }
+    return value;
+  }
+
+  final pmWarm = tracker?.pmWarmingUp(now) ?? false;
+  bool scdWarm(String field) => tracker?.scdWarmingUp(field) ?? false;
+  final pm1 = reading(
+      'pm1', measurement(state['pm1'] ?? sensors?['pm1'], max: 5000), pmWarm);
+  final pm25 = reading('pm25', measurement(state['pm25'], max: 5000), pmWarm);
+  final pm10 = reading('pm10', measurement(state['pm10'], max: 5000), pmWarm);
+  final co2 =
+      reading('co2', measurement(state['co2'], max: 50000), scdWarm('co2'));
+  final humidity = reading('humidity',
+      measurement(state['humidity'], max: 100), scdWarm('humidity'));
+  final temperature = reading(
+      'temperature',
+      measurement(state['temperature'], min: -40, max: 85),
+      scdWarm('temperature'));
   return Device(
       deviceId: deviceId,
       name:
@@ -156,25 +183,27 @@ Device _mapLegacyDevice(
       online: error == null && freshness == LegacyFreshness.fresh,
       lastSeen: changedAt ?? DateTime.fromMillisecondsSinceEpoch(0),
       snapshot: DeviceSnapshot(
-          co2: measurement(state['co2'], max: 50000),
-          pm1: measurement(state['pm1'] ?? sensors?['pm1'], max: 5000),
-          pm25Avg: measurement(state['pm25'], max: 5000),
-          pm10: measurement(state['pm10'], max: 5000),
+          co2: co2,
+          pm1: pm1,
+          pm25Avg: pm25,
+          pm10: pm10,
           mq135Raw: mq135Counts(state['mq135_raw'] ?? sensors?['mq135_raw']),
           aqi: null,
           aqiCategory: 'Unavailable',
           aqiTrend: null,
           gasIndex: measurement(state['gas_index'], max: 1000),
-          // v2 control fields are inert for legacy (controls are unavailable):
-          // the raw mode label, no fan level (0 is outside v2's 1..5), no mist.
+          // v2 control fields are inert for legacy (never shown or written; the
+          // legacy write path is mode-only): the raw mode label, no fan level
+          // (0 is outside v2's 1..5), no mist.
           fanLevel: 0,
           mist: false,
           mode: legacyModeLabel(state['mode']),
           legacyMode: legacyModeLabel(state['mode']),
           legacyFan: legacySwitchState(state['fan']),
           legacyMist: legacySwitchState(state['mist']),
-          humidity: measurement(state['humidity'], max: 100),
-          temperature: measurement(state['temperature'], min: -40, max: 85),
+          humidity: humidity,
+          temperature: temperature,
+          legacyWarmingUp: warming,
           forecast10: trend?.aqi10,
           forecast30: trend?.aqi30,
           forecastAt: trend?.calculatedAt,

@@ -131,6 +131,11 @@ class _LegacyDashboard extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = snapshot;
     final age = s.appReceivedAge;
+    // Post-reboot zeros (contract §4.3) are shown as warm-up, not as values.
+    String legacyValue(String key, num? value, String unit) =>
+        s.legacyWarmingUp.contains(key)
+            ? legacyWarmingUpLabel
+            : measurementLabel(value, unit);
     return ListView(padding: const EdgeInsets.all(16), children: [
       const Text(
           'Legacy firmware — the device sends no clock time; '
@@ -152,18 +157,16 @@ class _LegacyDashboard extends StatelessWidget {
       const SectionHeader(title: 'Sensor measurements'),
       Wrap(spacing: 12, runSpacing: 12, children: [
         _MetricCard(
-            label: 'CO₂', value: measurementLabel(s.co2, 'ppm'), metric: 'co2'),
+            label: 'CO₂', value: legacyValue('co2', s.co2, 'ppm'), metric: 'co2'),
         _MetricCard(
-            label: 'PM1',
-            value: measurementLabel(s.pm1, 'µg/m³'),
-            metric: 'pm1'),
+            label: 'PM1', value: legacyValue('pm1', s.pm1, 'µg/m³'), metric: 'pm1'),
         _MetricCard(
             label: 'PM2.5',
-            value: measurementLabel(s.pm25Avg, 'µg/m³'),
+            value: legacyValue('pm25', s.pm25Avg, 'µg/m³'),
             metric: 'pm25'),
         _MetricCard(
             label: 'PM10',
-            value: measurementLabel(s.pm10, 'µg/m³'),
+            value: legacyValue('pm10', s.pm10, 'µg/m³'),
             metric: 'pm10'),
         _MetricCard(
             label: 'MQ135 raw (0–4095), not a gas concentration',
@@ -171,14 +174,17 @@ class _LegacyDashboard extends StatelessWidget {
             metric: 'mq135'),
         _MetricCard(
             label: 'Humidity',
-            value: measurementLabel(s.humidity, '%'),
+            value: legacyValue('humidity', s.humidity, '%'),
             metric: 'humidity'),
         _MetricCard(
             label: 'Temperature',
-            value: measurementLabel(s.temperature, '°C'),
+            value: legacyValue('temperature', s.temperature, '°C'),
             metric: 'temperature'),
       ]),
-      LegacyUnitState(snapshot: s, padded: false),
+      LegacyUnitState(
+          snapshot: s,
+          padded: false,
+          note: "Change the mode on the Control tab or with the unit's buttons."),
       if (s.forecast10 != null || s.forecast30 != null) ...[
         const SectionHeader(title: 'Prototype trend estimate'),
         if (s.forecast10 != null)

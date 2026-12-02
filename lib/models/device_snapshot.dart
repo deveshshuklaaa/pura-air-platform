@@ -30,6 +30,11 @@ class DeviceSnapshot {
   /// written: controls are unavailable for legacy firmware.
   final String? legacyMode;
   final bool? legacyFan, legacyMist;
+
+  /// Legacy only: fields whose zero reading is a post-reboot warm-up value
+  /// (contract §4.3). Their numeric field is null and the UI shows
+  /// "Warming up". Keys: pm1, pm25, pm10, co2, temperature, humidity.
+  final Set<String> legacyWarmingUp;
   const DeviceSnapshot(
       {required this.co2,
       required this.pm25Avg,
@@ -60,7 +65,8 @@ class DeviceSnapshot {
       this.appReceivedAge,
       this.legacyMode,
       this.legacyFan,
-      this.legacyMist});
+      this.legacyMist,
+      this.legacyWarmingUp = const {}});
 
   DeviceSnapshot copyWith(
           {double? co2,
@@ -105,5 +111,6 @@ class DeviceSnapshot {
           appReceivedAge: appReceivedAge,
           legacyMode: legacyMode,
           legacyFan: legacyFan,
-          legacyMist: legacyMist);
+          legacyMist: legacyMist,
+          legacyWarmingUp: legacyWarmingUp);
 }

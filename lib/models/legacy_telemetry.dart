@@ -81,31 +81,78 @@ class LegacyFreshnessTracker {
 
   DateTime? _firstObservedAt;
   DateTime? _lastChangeAt;
+  DateTime? _resetAt;
   final Map<String, num> _lastValues = {};
   final Map<String, int> _changeCounts = {};
+  final Set<String> _nonZeroSinceReset = {};
 
   DateTime? get firstObservedAt => _firstObservedAt;
 
   /// Client receipt time of the most recent observed change.
   DateTime? get lastChangeAt => _lastChangeAt;
 
+  /// Client-clock estimate of the most recent device reset (reboot), or null
+  /// when none has been observed. A reset is a drop of `sensors.counter` or
+  /// `state.last_updated`; a first-seen counter <= 8 (<= 40 s of 5 s uploads)
+  /// or uptime < 40 s counts as a reset that many seconds before receipt.
+  DateTime? get lastResetAt => _resetAt;
+
   bool get proven => _changeCounts.values.any((count) => count >= 2);
 
-  void observeState(Map<String, dynamic>? state, DateTime receivedAt) =>
-      _observe('state.last_updated', state?['last_updated'], receivedAt);
+  void observeState(Map<String, dynamic>? state, DateTime receivedAt) {
+    _observe('state.last_updated', state?['last_updated'], receivedAt,
+        (uptime) => uptime >= 0 && uptime < legacyPmWarmup.inMilliseconds
+            ? Duration(milliseconds: uptime.round())
+            : null);
+    _observeScd(state);
+  }
 
-  void observeSensors(Map<String, dynamic>? sensors, DateTime receivedAt) =>
-      _observe('sensors.counter', sensors?['counter'], receivedAt);
+  void observeSensors(Map<String, dynamic>? sensors, DateTime receivedAt) {
+    _observe('sensors.counter', sensors?['counter'], receivedAt,
+        (counter) => counter >= 1 && counter <= 8 && counter % 1 == 0
+            ? Duration(seconds: 5 * (counter.toInt() - 1))
+            : null);
+    _observeScd(sensors);
+  }
 
-  void _observe(String field, dynamic value, DateTime receivedAt) {
+  void _observe(String field, dynamic value, DateTime receivedAt,
+      Duration? Function(num value) sinceResetOnFirstSight) {
     _firstObservedAt ??= receivedAt;
     if (value is! num || !value.isFinite) return;
     final previous = _lastValues[field];
     _lastValues[field] = value;
-    if (previous == null || previous == value) return;
+    if (previous == null) {
+      final since = sinceResetOnFirstSight(value);
+      if (since != null) _markReset(receivedAt.subtract(since));
+      return;
+    }
+    if (previous == value) return;
+    if (value < previous) _markReset(receivedAt);
     _changeCounts[field] = (_changeCounts[field] ?? 0) + 1;
     _lastChangeAt = receivedAt;
   }
+
+  void _markReset(DateTime at) {
+    if (_resetAt == null || at.isAfter(_resetAt!)) _resetAt = at;
+    _nonZeroSinceReset.clear();
+  }
+
+  void _observeScd(Map<String, dynamic>? values) {
+    for (final field in legacyScdFields) {
+      final v = values?[field];
+      if (v is num && v.isFinite && v != 0) _nonZeroSinceReset.add(field);
+    }
+  }
+
+  /// PM == 0 is warm-up within [legacyPmWarmup] of the last observed reset.
+  bool pmWarmingUp(DateTime now) {
+    final reset = _resetAt;
+    return reset != null && now.difference(reset) <= legacyPmWarmup;
+  }
+
+  /// SCD 0.0 is warm-up until the field's first non-zero value after a reset.
+  bool scdWarmingUp(String field) =>
+      _resetAt != null && !_nonZeroSinceReset.contains(field);
 
   LegacyFreshness status(DateTime now) {
     if (!proven) {
@@ -164,27 +211,52 @@ String formatReceiptAge(Duration age) {
   return '${seconds ~/ 3600}h ${(seconds % 3600) ~/ 60}m';
 }
 
-/// Shown wherever a v2 device would offer controls. The legacy ESP1 firmware
-/// does not read devices/<id>/controls, so the app offers no write path at all.
-const legacyControlsUnavailableMessage =
-    "Controls unavailable for this firmware: use the unit's buttons";
+// --- Legacy controls (docs/development/PURA_AIR_RTDB_CONTRACT.md §2-§3) ---
 
-/// Modes the legacy firmware is known to write to `/state.mode` (IDEAL only in
-/// the older 4 Aug build). Shown verbatim, never mapped to AUTO/MANUAL.
-const legacyKnownModes = {'SMART', 'ECO', 'POWER', 'IDEAL'};
+/// The only `controls/mode` values the flashed ESP1 accepts (case-sensitive),
+/// in button order. ESP1 ignores anything else. There is no cloud command for
+/// fan or mist on their own.
+const legacyCommandModes = ['ECO', 'POWER', 'SMART'];
 
-/// The raw legacy mode when it is one of [legacyKnownModes] (exact match),
-/// otherwise 'Unknown'.
+/// One-line mode explanations (contract §3).
+const legacyModeExplanations = {
+  'ECO': 'Fan ON, mist OFF.',
+  'POWER': 'Fan ON, mist ON.',
+  'SMART': 'Fan and mist follow the cloud forecast; '
+      'without one they keep their last state.',
+};
+
+/// Shown with the legacy mode controls: fan and mist have no cloud command.
+const legacyNoRelayCommandMessage =
+    "Fan and mist can't be switched individually from the app: "
+    "use the unit's buttons.";
+
+/// Shown to shared (non-owner) members on the Control tab.
+const legacySharedReadOnlyMessage =
+    'Shared access is read-only. Only the owner can change the mode.';
+
+/// The raw `state.mode` when it is exactly ECO, POWER or SMART; otherwise
+/// 'Unknown'. Never mapped to AUTO/MANUAL.
 String legacyModeLabel(dynamic value) =>
-    value is String && legacyKnownModes.contains(value) ? value : 'Unknown';
+    value is String && legacyCommandModes.contains(value) ? value : 'Unknown';
 
-/// Legacy `/state.fan` / `/state.mist`: accepts only true/false or the
-/// integers 1/0. Anything else (absent, strings, 2, 1.5, ...) is unknown (null).
-bool? legacySwitchState(dynamic value) {
-  if (value == true || (value is int && value == 1)) return true;
-  if (value == false || (value is int && value == 0)) return false;
-  return null;
-}
+/// Legacy `state.fan` / `state.mist` are JSON booleans: ESP1's belief about
+/// the relays (last command sent), not an electrical confirmation. Anything
+/// that is not a bool is unknown (null).
+bool? legacySwitchState(dynamic value) => value is bool ? value : null;
 
 String legacySwitchLabel(bool? value) =>
     value == null ? 'Unknown' : (value ? 'ON' : 'OFF');
+
+// --- Warm-up zeros after a reboot (contract §4.3) ---
+
+/// PM values of exactly 0 within this long of an observed reset are treated as
+/// PMS warm-up, not as clean air.
+const legacyPmWarmup = Duration(seconds: 40);
+
+/// SCD4x fields whose 0.0 before the first non-zero value after a reset means
+/// "no reading yet".
+const legacyScdFields = ['co2', 'temperature', 'humidity'];
+
+/// Label used instead of a value while a field is warming up.
+const legacyWarmingUpLabel = 'Warming up';
