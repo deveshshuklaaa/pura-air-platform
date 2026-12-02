@@ -131,14 +131,49 @@ test('F3: device data stale (no new counter > 120 s on receipt time) -> fan ON, 
   assert.deepEqual(m.map((x) => x.mist), [true, true, false]);
 });
 
-test('F3: fresh device, insufficient PM history -> hold the device fan, mist OFF ("service warming up")', () => {
-  for (const deviceFan of [true, false]) {
-    const r = run([[0, noPm(), humid(0, 30, deviceFan)], [200, noPm(), humid(200, 30, deviceFan)]]);
-    assert.deepEqual(r.map((x) => [x.fan, x.mist]), [[deviceFan, false], [deviceFan, false]]);
-    assert.match(r[0].reasons.join(), /service warming up \(PM history insufficient\): holding the device's fan/);
+test('F3: fresh device, insufficient PM history -> hold the SERVICE\'s own last fan, mist OFF ("service warming up")', () => {
+  for (const serviceFan of [true, false]) {
+    for (const deviceFan of [true, false, undefined]) {
+      const start = { ...initialPolicyState(), fan: serviceFan, fan_changed_ms: T0 - 600 * S };
+      const r = run([[0, noPm(), humid(0, 30, deviceFan)], [200, noPm(), humid(200, 30, deviceFan)]], { mist_enabled: true }, start);
+      assert.deepEqual(r.map((x) => [x.fan, x.mist]), [[serviceFan, false], [serviceFan, false]], `service ${serviceFan} device ${deviceFan}`);
+      assert.ok(r[0].reasons.includes(`service warming up (PM history insufficient): holding the service's last fan ${serviceFan ? 'ON' : 'OFF'}, mist OFF`));
+    }
   }
-  // Unknown device fan: keep the policy's previous fan.
-  assert.equal(run([[0, noPm(), humid(0, 30)]])[0].fan, false);
+  // No persisted policy state: OFF.
+  assert.equal(run([[0, noPm(), humid(0, 30, true)]])[0].fan, false);
+});
+
+test('echo case: forecast fan true, device reports false and follows 5 s later -> no oscillation', () => {
+  // 2 Dec defect: the service held the device's fan while warming up; in SMART the device follows the
+  // service's forecast with ~5 s delay, so each evaluation flipped the other's state.
+  let state = { ...initialPolicyState(), fan: true, fan_changed_ms: T0 - 1000 * S, fan_reason: 'device_stale' };
+  let deviceFan = false; // the unit missed the stale fail-safe write while offline
+  const fans = [];
+  for (let sec = 0; sec <= 180; sec += 5) {
+    const d = decide(noPm(), humid(sec, 50, deviceFan), state, T0 + sec * S, {});
+    state = d.nextPolicyState;
+    fans.push(d.fan);
+    deviceFan = d.fan; // SMART: the device follows forecast/fan 5 s later
+  }
+  assert.ok(fans.every((f) => f === true), fans.join());
+});
+
+test('minimum ON / OFF times apply to every fan change except the stale fail-safe OFF -> ON', () => {
+  const link = (fan) => ({ update_seen: false, attached_at_ms: T0, device_fan: fan });
+  // Waiting-for-update hold: the fan went ON 60 s ago, the device reports OFF -> minimum ON time holds it.
+  const on = { ...initialPolicyState(), fan: true, fan_changed_ms: T0 - 60 * S };
+  const w = decide(clearPm(), humid(0, 50, false), on, T0, {}, link(false));
+  assert.deepEqual([w.fan, w.reason], [true, 'fan on: minimum ON time']);
+  // ... and the same after min_on_s.
+  const on2 = { ...on, fan_changed_ms: T0 - 300 * S };
+  assert.equal(decide(clearPm(), humid(0, 50, false), on2, T0, {}, link(false)).fan, false);
+  // Waiting-for-update hold OFF -> ON within minimum OFF time waits.
+  const off = { ...initialPolicyState(), fan: false, fan_changed_ms: T0 - 30 * S };
+  const w2 = decide(clearPm(), humid(0, 50, true), off, T0, {}, link(true));
+  assert.deepEqual([w2.fan, w2.reason], [false, 'fan off: minimum OFF time']);
+  // Stale fail-safe OFF -> ON bypasses minimum OFF time.
+  assert.equal(decide(clearPm(), null, off, T0, {}).fan, true);
 });
 
 test('F3: a cold start with fresh device data never forces the fan ON', () => {

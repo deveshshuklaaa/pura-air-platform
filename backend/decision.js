@@ -27,8 +27,11 @@
 // Missing data (F3, owner decision)
 //   Device STALE (latestClean missing or no new sensors.counter for more than device_stale_s, measured on
 //   receipt time): fan ON, mist OFF, reason "device data stale" (fail-safe; overrides minimum OFF).
-//   Device FRESH but PM history insufficient: hold the device's reported state.fan, mist OFF, reason
-//   "service warming up". A cold start with fresh device data therefore never forces the fan ON.
+//   Device FRESH but PM history insufficient: hold the SERVICE's own last published fan (persisted policy
+//   state; none -> OFF), mist OFF, reason "service warming up". Never the device's reported state.fan: in
+//   SMART the device follows `forecast`, so holding its echo made the service and the unit chase each other
+//   (2 Dec live run: ~36 relay switches in ~3 min).
+//   Minimum ON / OFF times apply to EVERY fan change except the stale fail-safe OFF -> ON.
 //   During mist (F1): while mist is ON (policy or observed) and for settle_s + pm_sense_s after it, PM
 //   samples are excluded by design; reason "PM unmeasured (mist)", fan unchanged. Afterwards the rules
 //   above apply again.
@@ -39,7 +42,7 @@
 //   Forced OFF after mist_max_on_s.
 const { STATUS, PM_PARAMETERS } = require('./tpf');
 
-const POLICY_VERSION = 'p2b-1';
+const POLICY_VERSION = 'p2c-1';
 
 const DEFAULTS = Object.freeze({
   trigger_count: 3,
@@ -127,7 +130,7 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
 
   let wantFan = prev.fan;
   let wantReason = prev.fan_reason;
-  let failSafe = false; // fan set by a data rule, not by PM: bypasses minimum ON/OFF times
+  let failSafe = false; // stale fail-safe OFF -> ON: the only change that bypasses minimum ON/OFF times
   let mistForcedOff = false;
   let primary = null; // the short `reason`
   const waiting = link !== null && typeof link === 'object' && link.update_seen === false;
@@ -138,7 +141,6 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
     if (typeof link.device_fan === 'boolean') {
       wantFan = link.device_fan;
       wantReason = 'device_hold';
-      failSafe = true;
     }
     primary = 'waiting for device update';
     reasons.push(`waiting for device update (the first snapshot after attaching is a baseline only): holding the device's fan ${typeof link.device_fan === 'boolean' ? (link.device_fan ? 'ON' : 'OFF') : `(unknown; keeping ${prev.fan ? 'ON' : 'OFF'})`}, mist OFF`);
@@ -161,13 +163,8 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
     } else {
       mistForcedOff = true;
       primary = 'service warming up';
-      const deviceFan = latestClean.device_fan;
-      if (typeof deviceFan === 'boolean') {
-        wantFan = deviceFan;
-        wantReason = 'device_hold';
-        failSafe = true;
-      }
-      reasons.push(`service warming up (PM history insufficient): holding the device's fan ${typeof deviceFan === 'boolean' ? (deviceFan ? 'ON' : 'OFF') : `(unknown; keeping ${prev.fan ? 'ON' : 'OFF'})`}, mist OFF`);
+      wantFan = prev.fan; // the service's own last published fan, never the device's echo of it
+      reasons.push(`service warming up (PM history insufficient): holding the service's last fan ${prev.fan ? 'ON' : 'OFF'}, mist OFF`);
     }
   } else if (!prev.fan) {
     st.release_since_ms = null;
@@ -201,7 +198,7 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
       }
     }
   }
-  if (!failSafe && wantFan !== prev.fan && prev.fan_changed_ms !== null) {
+  if (!(failSafe && wantFan && !prev.fan) && wantFan !== prev.fan && prev.fan_changed_ms !== null) {
     const elapsed = now - prev.fan_changed_ms;
     if (prev.fan && elapsed < s(cfg.min_on_s)) {
       wantFan = true;

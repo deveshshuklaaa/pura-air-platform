@@ -255,15 +255,6 @@ bool? legacySwitchState(dynamic value) => value is bool ? value : null;
 String legacySwitchLabel(bool? value) =>
     value == null ? 'Unknown' : (value ? 'ON' : 'OFF');
 
-/// Legacy `state.aqi` is accepted only when it is an integer 0..500
-/// (US-EPA scale, instantaneous on ESP1). Anything else becomes null
-/// ("Unavailable").
-int? legacyDeviceAqi(dynamic value) {
-  if (value is! num || !value.isFinite || value % 1 != 0) return null;
-  if (value < 0 || value > 500) return null;
-  return value.toInt();
-}
-
 /// Display-only rounding for legacy metrics:
 /// CO2 0 dp, humidity 0 dp, temperature 1 dp, PM integers.
 String formatLegacyMeasurement(String key, num? value, String unit) {
@@ -298,6 +289,37 @@ const legacyWarmupStuckThreshold = Duration(minutes: 2);
 const legacyCheckSensorLabel = 'No reading, check sensor';
 
 // --- P3-app: compact prediction payload (prediction-service.js) ---
+
+/// PM action levels of the prediction service (tpf-profiles.json, home). They
+/// sit on the CPCB Satisfactory / Moderately polluted boundary, so alerts name
+/// that CPCB category.
+const legacyPmActionLevels = {'pm25': 60, 'pm10': 100};
+const legacyPmAlertCategory = 'Moderately polluted';
+
+/// Alert / detail text for an APPROACHING or EXCEEDED parameter. PM texts use
+/// CPCB category names; CO2 has no CPCB category.
+String legacyAlertText(String param, LegacyTpfParam entry) {
+  final label = switch (param) {
+    'pm25' => 'PM2.5',
+    'pm10' => 'PM10',
+    'co2' => 'CO₂',
+    _ => param.toUpperCase(),
+  };
+  final mins = entry.etaMinutes;
+  final level = legacyPmActionLevels[param];
+  if (level != null) {
+    return entry.status == 'EXCEEDED'
+        ? '$label: $legacyPmAlertCategory (above $level µg/m³)'
+        : (mins != null
+            ? '$label reaches $legacyPmAlertCategory in ~$mins min'
+            : '$label approaching $legacyPmAlertCategory');
+  }
+  return entry.status == 'EXCEEDED'
+      ? '$label: above limit'
+      : (mins != null
+          ? '$label reaches limit in ~$mins min'
+          : '$label approaching limit');
+}
 
 /// Forecast `calculated_at` must be within 90 s of phone time to be fresh.
 const legacyPredictionMaxAge = Duration(seconds: 90);
@@ -503,12 +525,7 @@ class LegacyPredictionAlertTracker {
         if (_canSend(dedupKey, now)) {
           _lastSentAt[dedupKey] = now;
           final label = _paramLabel(param);
-          final mins = entry.etaMinutes;
-          final body = entry.status == 'EXCEEDED'
-              ? '$label: Above limit'
-              : (mins != null
-                  ? '$label reaches limit in ~$mins min'
-                  : '$label approaching limit');
+          final body = legacyAlertText(param, entry);
           await send(
             id: _notificationId(dedupKey),
             title: '$deviceName — $label ${entry.status.toLowerCase()}',

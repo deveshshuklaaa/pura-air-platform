@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 
 import '../models/device.dart';
+import '../models/history_bucket.dart';
 import '../models/legacy_telemetry.dart';
 import '../services/device_api_client.dart';
 import '../models/telemetry_reading.dart';
@@ -330,6 +331,23 @@ class FirestoreDeviceRepository implements DeviceRepository {
           ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
         return readings;
       });
+
+  /// Legacy devices: the newest 1-minute buckets written by the prediction
+  /// service (backend/history.js), oldest first. 1440 = 24 h of minutes.
+  static const legacyHistoryLimit = 1440;
+  Stream<List<HistoryBucket>> watchHistoryBuckets(String deviceId) =>
+      _firestore
+          .collection('devices')
+          .doc(deviceId)
+          .collection('history')
+          .orderBy('timestamp', descending: true)
+          .limit(legacyHistoryLimit)
+          .snapshots()
+          .map((snapshot) => snapshot.docs
+              .map((doc) => HistoryBucket.parse(doc.data()))
+              .whereType<HistoryBucket>()
+              .toList()
+            ..sort((a, b) => a.timestamp.compareTo(b.timestamp)));
 
   Map<String, dynamic> _asMap(dynamic value) {
     return value is Map

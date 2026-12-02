@@ -2,13 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../state/device_state.dart';
 import '../widgets/history_chart.dart';
-
-/// Legacy ESP1 firmware writes only live RTDB nodes; it never records history.
-const legacyNoHistoryMessage =
-    "No history recorded by this device's current firmware";
-const legacyOlderHistoryNote =
-    "This device's current firmware records no history; the records below "
-    'were stored earlier by other firmware.';
+import '../widgets/legacy_history_chart.dart';
 
 class HistoryScreen extends ConsumerWidget {
   const HistoryScreen({super.key});
@@ -18,21 +12,14 @@ class HistoryScreen extends ConsumerWidget {
     if (device == null) {
       return const Center(child: Text('No device selected.'));
     }
-    final legacy = device.snapshot.isLegacy;
-    const legacyEmpty = Center(
-        child: Padding(
-            padding: EdgeInsets.all(24),
-            child: Text(legacyNoHistoryMessage,
-                key: Key('legacy-no-history'), textAlign: TextAlign.center)));
+    if (device.snapshot.isLegacy) return const _LegacyHistory();
     return ref.watch(selectedDeviceHistoryProvider).when(
         data: (rows) {
           if (rows.isEmpty) {
-            if (legacy) return legacyEmpty;
             return const Center(child: Text('No measured history yet.'));
           }
           return ListView(padding: const EdgeInsets.all(16), children: [
             Text('History', style: Theme.of(context).textTheme.titleLarge),
-            if (legacy) const Text(legacyOlderHistoryNote),
             if (rows.any((r) => r.isTestData))
               const Text('SIMULATED TEST DATA'),
             HistoryChart(
@@ -53,10 +40,31 @@ class HistoryScreen extends ConsumerWidget {
           ]);
         },
         loading: () => const Center(child: CircularProgressIndicator()),
-        error: (_, __) => legacy
-            ? legacyEmpty
-            : const Center(
+        error: (_, __) => const Center(
             child: Text(
                 'History unavailable — check your connection or access.')));
   }
+}
+
+/// Legacy devices: 1-minute buckets written by the prediction service.
+class _LegacyHistory extends ConsumerWidget {
+  const _LegacyHistory();
+  @override
+  Widget build(BuildContext context, WidgetRef ref) =>
+      ref.watch(selectedDeviceHistoryBucketsProvider).when(
+          data: (buckets) => ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    Text('History',
+                        style: Theme.of(context).textTheme.titleLarge),
+                    LegacyHistoryView(buckets: buckets),
+                  ]),
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, __) => const Center(
+              child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                      'History unavailable — check your connection or access.',
+                      key: Key('legacy-history-error'),
+                      textAlign: TextAlign.center))));
 }

@@ -90,8 +90,13 @@ test('source guard: forecast is a write target only in the guarded live entry; o
   const hits = lines.filter((l) => /\/forecast['"`]/.test(l));
   assert.equal(hits.length, 1, hits.join('\n'));
   assert.match(hits[0], /^\s*live: Object\.freeze\(\['devices\/<id>\/forecast', 'devices\/<id>\/forecast_shadow'\]\), \/\/ guarded live branch$/);
-  assert.equal((source.match(/\.set\s*\(/g) || []).length, 2); // adapter set() + the guarded rtdb.set() call
+  // adapter set() + the guarded rtdb.set() call + the in-memory historyPending Map
+  assert.equal((source.match(/\.set\s*\(/g) || []).length, 3);
   assert.deepEqual(source.match(/rtdb\.set\(/g), ['rtdb.set(']);
+  assert.deepEqual(source.match(/historyPending\.set\(/g), ['historyPending.set(']);
+  // The only Firestore write goes through history.js's guard (devices/<id>/history/<numeric id>).
+  assert.deepEqual(source.match(/historyStore\.[a-z]+\(|hist\.writeHistoryGuarded\(/gi), ['hist.writeHistoryGuarded(']);
+  assert.equal(svc.HISTORY_WRITE_PATH, 'devices/<id>/history/<numeric id>');
   assert.match(source, /function writeGuarded\(rtdb, deviceId, mode, targetPath, value\) \{\n  if \(!allowedWritePaths\(mode, deviceId\)\.includes\(targetPath\)\) \{/);
   for (const forbidden of [/\.update\s*\(/, /\.remove\s*\(/, /\.push\s*\(\s*\)/, /\.transaction\s*\(/, /onDisconnect/, /firestore\s*[.(]/i, /\.setWithPriority/]) {
     assert.doesNotMatch(source, forbidden, String(forbidden));
@@ -205,7 +210,7 @@ test('live mode: every payload goes to forecast and forecast_shadow; shadow mode
   await live.service.stop();
   assert.deepEqual(live.rtdb.writes.slice(-2).map((w) => w.path).sort(), [LIVE, SHADOW].sort());
   for (const w of live.rtdb.writes.slice(-2)) assert.deepEqual([w.value.fan, w.value.mist, w.value.reason], [false, false, 'service stopping']);
-  assert.match(live.logs[0], /mode=live .* targets=forecast,forecast_shadow$/);
+  assert.match(live.logs[0], /mode=live .* targets=forecast,forecast_shadow history=off$/);
   const shadow = harness();
   for (let sec = 0; sec <= 60; sec += 5) { shadow.upload(sec, 100 + sec / 5); await shadow.tickAt(sec); }
   await shadow.service.stop();
@@ -271,7 +276,7 @@ test('immediate write on change: device goes stale -> fan ON, mist OFF, DEVICE_S
   const last = h.shadowWrites().at(-1);
   assert.equal((last.calculated_at - T0) / S, 185); // not at the next 25 s refresh
   assert.deepEqual([last.fan, last.mist, last.reason, last.alerts], [true, false, 'device data stale', ['DEVICE_STALE']]);
-  assert.match(h.service.statusLine(), /^status mode=shadow device=stale last_counter=112 fan=ON mist=OFF write=ok$/);
+  assert.match(h.service.statusLine(), /^status mode=shadow device=stale last_counter=112 fan=ON mist=OFF write=ok history=off$/);
 });
 
 test('immediate write when a CO2 ventilate alert appears (action 1500 ppm), fan unchanged', async () => {
@@ -302,7 +307,7 @@ test('warm start: last 30 min of recordings; TPF ready once the device updates',
   fs.writeFileSync(svc.recordingFile(dir, DEVICE, T0), `${lines.join('\n')}\n`);
   const h = harness({ dir });
   assert.equal(h.service.history.length, 360);
-  assert.match(h.logs[0], /warm_start_events=360 skipped_lines=1 targets=forecast_shadow$/);
+  assert.match(h.logs[0], /warm_start_events=360 skipped_lines=1 targets=forecast_shadow history=off$/);
   h.upload(0, 4999); // baseline snapshot (same counter as the last recording)
   h.upload(5, 5000); // first device update
   await h.tickAt(5);
@@ -337,20 +342,71 @@ test('reboot end-to-end: warm-up zeros recorded but never read as clean air', as
   assert.equal(readJsonl(svc.recordingFile(h.dir, DEVICE, T0)).length, 2 * (61 + 24));
 });
 
-test('warming up holds the device fan (ECO: fan ON) instead of forcing it; compare line fields', async () => {
+test('warming up holds the service\'s own last fan, never the device\'s (ECO: fan ON); compare line fields', async () => {
   for (const fan of [true, false]) {
     const h = harness();
     h.upload(0, 100, {}, { fan, mode: fan ? 'ECO' : 'SMART' });
     h.upload(5, 101, {}, { fan, mode: fan ? 'ECO' : 'SMART' });
     await h.tickAt(5);
     const v = h.shadowWrites()[0];
-    assert.deepEqual([v.fan, v.mist, v.reason], [fan, false, 'service warming up']);
+    assert.deepEqual([v.fan, v.mist, v.reason], [false, false, 'service warming up']); // no policy state -> OFF
     const line = compareLines(h)[0];
-    assert.deepEqual([line.device_mode, line.device_fan, line.device_mist, line.shadow_fan, line.mode], [fan ? 'ECO' : 'SMART', fan, false, fan, 'shadow']);
+    assert.deepEqual([line.device_mode, line.device_fan, line.device_mist, line.shadow_fan, line.mode], [fan ? 'ECO' : 'SMART', fan, false, false, 'shadow']);
     assert.deepEqual(Object.keys(line), ['t', 'mode', 'shadow_fan', 'shadow_mist', 'reason', 'device_mode', 'device_fan', 'device_mist',
       'device_update_seen', 'pm25', 'co2', 'humidity', 'tpf', 'alerts', 'reasons']);
     assert.deepEqual(Object.keys(line.tpf.pm25), ['status', 'eta_s', 'confidence', 'current', 'samples_used']);
   }
+  // A persisted policy fan ON is held through warm-up whatever the device reports.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pura-svc-'));
+  fs.writeFileSync(path.join(dir, `${DEVICE}-policy-state.json`), JSON.stringify({ fan: true, mist: false, fan_changed_ms: T0 - 900 * S }));
+  const h = harness({ dir });
+  h.upload(0, 100, {}, { fan: false });
+  h.upload(5, 101, {}, { fan: false });
+  await h.tickAt(5);
+  assert.deepEqual([h.shadowWrites()[0].fan, h.shadowWrites()[0].reason], [true, 'service warming up']);
+});
+
+test('regression (2 Dec live run): replay of the reconnect window with SMART echo -> at most 1 fan switch', async () => {
+  // Real recorded sensor/state events (test/fixtures/live-2dec-reconnect.json). The unit was offline
+  // ~1300 s, came back, and in SMART followed forecast/fan. Before the fix the service held the device's
+  // echo of its own forecast while warming up: 36 relay switches in ~3 min. This replay against the old
+  // decision.js gives 7 switches in the window (fail); the fix gives at most 1. The device's state.fan is
+  // replaced by the echo of the live forecast, as the flashed ESP1 does in SMART.
+  const fx = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'live-2dec-reconnect.json'), 'utf8'));
+  const rtdb = fakeRtdb();
+  const clock = { t: fx.service_started_ms };
+  const liveFan = []; // [t, fan] of every forecast write
+  const set = rtdb.set.bind(rtdb);
+  rtdb.set = (p, v) => { if (p === LIVE) liveFan.push([clock.t, v.fan]); return set(p, v); };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pura-svc-'));
+  const service = svc.createService({ deviceId: DEVICE, rtdb, mode: 'live', now: () => clock.t, recordingsDir: dir, profilesDoc, log: () => {} });
+  const events = fx.events.filter((e) => e.received_at_ms >= fx.service_started_ms);
+  const before = fx.events.filter((e) => e.received_at_ms < fx.service_started_ms).at(-1);
+  service.start({ timers: false });
+  rtdb.emit(`devices/${DEVICE}/sensors`, before.sensors); // snapshots delivered on attach
+  rtdb.emit(`devices/${DEVICE}/state`, before.state);
+  // The unit applies a forecast change on its next 5 s cycle: its state.fan reflects writes >= 5 s old.
+  const echo = (t, recorded) => { const w = liveFan.filter(([wt]) => wt <= t - 5 * S).at(-1); return w ? w[1] : recorded; };
+  const end = fx.first_update_ms + 300 * S;
+  let i = 0;
+  for (let t = fx.service_started_ms; t <= end; t += 5 * S) {
+    for (; i < events.length && events[i].received_at_ms <= t; i += 1) {
+      const e = events[i];
+      clock.t = e.received_at_ms;
+      if (e.kind === 'sensors') rtdb.emit(`devices/${DEVICE}/sensors`, e.sensors);
+      else rtdb.emit(`devices/${DEVICE}/state`, { ...e.state, fan: echo(e.received_at_ms, e.state.fan) });
+    }
+    clock.t = t;
+    await service.tick();
+  }
+  const lines = readJsonl(path.join(dir, `${DEVICE}-shadow-compare.jsonl`)).filter((l) => l.t >= fx.first_update_ms && l.t <= end);
+  assert.ok(lines.length >= 55, `lines ${lines.length}`);
+  const switches = lines.slice(1).filter((l, k) => l.shadow_fan !== lines[k].shadow_fan).length;
+  assert.ok(switches <= 1, `fan switches in the reconnect window: ${switches}`);
+  const writes = liveFan.filter(([t]) => t >= fx.first_update_ms && t <= end).map(([, f]) => f);
+  assert.ok(writes.slice(1).filter((f, k) => f !== writes[k]).length <= 1);
+  assert.ok(lines.some((l) => l.reason === 'service warming up'));
+  assert.ok(lines.every((l) => l.device_update_seen === true));
 });
 
 test('failed writes are reported and retried on the next evaluation', async () => {
@@ -385,7 +441,7 @@ test('status and log lines carry state words only (no payload, no URLs, no crede
   h.upload(0, 100);
   h.upload(5, 101);
   await h.tickAt(5);
-  assert.match(h.service.statusLine(), /^status mode=shadow device=fresh last_counter=101 fan=OFF mist=OFF write=ok$/);
+  assert.match(h.service.statusLine(), /^status mode=shadow device=fresh last_counter=101 fan=OFF mist=OFF write=ok history=off$/);
   for (const l of h.logs) assert.doesNotMatch(l, /https?:|firebaseio|private_key|\{/);
 });
 
@@ -439,4 +495,87 @@ test('stop file: polls STOP-<id>, runs shutdown write to active paths, deletes s
     }
     assert.match(logs2.at(-1), new RegExp(`prediction service stopped mode=${mode} write=ok`));
   }
+});
+
+// --- Firestore history (FINAL-2) ---
+
+function fakeHistoryStore() {
+  return {
+    docs: new Map(), fail: false, attempts: 0,
+    set(p, value) {
+      this.attempts += 1;
+      if (this.fail) return Promise.reject(Object.assign(new Error('unavailable'), { code: 'unavailable' }));
+      this.docs.set(p, JSON.parse(JSON.stringify(value)));
+      return Promise.resolve();
+    },
+  };
+}
+
+function historyHarness(store, opts = {}) {
+  const rtdb = fakeRtdb();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pura-svc-'));
+  const clock = { t: T0 };
+  const logs = [];
+  const service = svc.createService({ deviceId: DEVICE, rtdb, mode: 'shadow', now: () => clock.t, recordingsDir: dir, profilesDoc, log: (l) => logs.push(l), historyStore: store, ...opts });
+  service.start({ timers: false });
+  const upload = (sec, counter, values = {}) => {
+    clock.t = T0 + sec * S;
+    const reading = { pm1: 6, pm25: 10, pm10: 15, co2: 650, temperature: 26, humidity: 50, mq135_raw: 1800, ...values };
+    rtdb.emit(`devices/${DEVICE}/sensors`, { ...reading, counter, timestamp: 123456 });
+    rtdb.emit(`devices/${DEVICE}/state`, { ...reading, fan: sec >= 30 && sec < 60, mist: false, mode: 'SMART', last_updated: 123456 });
+  };
+  const tickAt = async (sec) => { clock.t = T0 + sec * S; await service.tick(); };
+  return { service, clock, logs, upload, tickAt, dir };
+}
+
+test('history: one doc per completed minute at devices/<id>/history/<bucket_start_ms>, written 5 s after the minute', async () => {
+  const store = fakeHistoryStore();
+  const h = historyHarness(store);
+  assert.match(h.logs[0], / history=on$/);
+  for (let sec = 0; sec <= 125; sec += 5) {
+    h.upload(sec, 100 + sec / 5, { pm25: sec < 60 ? 20 : 40, pm10: sec < 60 ? 30 : 50 });
+    await h.tickAt(sec);
+    if (sec === 60) assert.equal(store.docs.size, 0, 'minute 0 is written only 5 s after it ends');
+    if (sec === 65) assert.deepEqual([...store.docs.keys()], [`devices/${DEVICE}/history/${T0}`]);
+  }
+  assert.deepEqual([...store.docs.keys()], [`devices/${DEVICE}/history/${T0}`, `devices/${DEVICE}/history/${T0 + 60000}`]);
+  const m0 = store.docs.get(`devices/${DEVICE}/history/${T0}`);
+  assert.deepEqual(m0, {
+    timestamp: T0, pm1: 6, pm25: 20, pm10: 30, co2: 650, temperature: 26, humidity: 50, pm25_max: 20, pm10_max: 30,
+    aqi_in: 33, aqi_in_category: 'Good', fan_on_fraction: 0.5, mist_on_fraction: 0, pm_excluded_fraction: 0,
+    samples: 12, source: 'prediction-service',
+  });
+  assert.equal(typeof m0.timestamp, 'number');
+  assert.equal(store.docs.get(`devices/${DEVICE}/history/${T0 + 60000}`).pm25, 40);
+  assert.match(h.service.statusLine(), / history=ok$/);
+  // Re-ticking writes nothing new (each minute is queued once); stop flushes the partial last minute.
+  const before = store.attempts;
+  await h.tickAt(126);
+  assert.equal(store.attempts, before);
+  await h.service.stop();
+  assert.ok(store.docs.has(`devices/${DEVICE}/history/${T0 + 120000}`));
+  assert.equal(store.docs.get(`devices/${DEVICE}/history/${T0 + 120000}`).samples, 2);
+});
+
+test('history: failed writes are logged once per failure and retried until they succeed', async () => {
+  const store = fakeHistoryStore();
+  store.fail = true;
+  const h = historyHarness(store);
+  for (let sec = 0; sec <= 70; sec += 5) { h.upload(sec, 100 + sec / 5); await h.tickAt(sec); }
+  const fails = h.logs.filter((l) => l.startsWith('history_write_fail'));
+  assert.deepEqual(fails, [`history_write_fail bucket=${T0} code=unavailable`, `history_write_fail bucket=${T0} code=unavailable`]);
+  assert.match(h.service.statusLine(), / history=pending\(1\)$/);
+  assert.ok(h.logs.every((l) => !/http|key|secret|pm25/i.test(l)));
+  store.fail = false;
+  h.upload(75, 115);
+  await h.tickAt(75);
+  assert.ok(store.docs.has(`devices/${DEVICE}/history/${T0}`));
+  assert.match(h.service.statusLine(), / history=ok$/);
+});
+
+test('history: without a store the service writes no history (history=off)', async () => {
+  const h = historyHarness(null);
+  assert.match(h.logs[0], / history=off$/);
+  for (let sec = 0; sec <= 70; sec += 5) { h.upload(sec, 100 + sec / 5); await h.tickAt(sec); }
+  assert.match(h.service.statusLine(), / history=off$/);
 });

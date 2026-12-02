@@ -1,6 +1,7 @@
 import 'device.dart';
 import 'device_snapshot.dart';
 import 'legacy_telemetry.dart';
+import '../utils/cpcb_aqi.dart';
 
 const indicatorVersion = 'pura-particulate-v1';
 
@@ -186,7 +187,9 @@ Device _mapLegacyDevice(
       'temperature',
       measurement(state['temperature'], min: -40, max: 85),
       scdWarm('temperature'));
-  final aqi = legacyDeviceAqi(state['aqi']);
+  // Indian AQI (CPCB breakpoints) estimated from the live PM; the firmware's
+  // own state.aqi is ignored (its scale is not the product's AQI).
+  final indianAqi = cpcbAqi(pm25: pm25, pm10: pm10);
   return Device(
       deviceId: deviceId,
       name:
@@ -200,8 +203,9 @@ Device _mapLegacyDevice(
           pm25Avg: pm25,
           pm10: pm10,
           mq135Raw: mq135Counts(state['mq135_raw'] ?? sensors?['mq135_raw']),
-          aqi: aqi,
-          aqiCategory: aqi == null ? 'Unavailable' : 'Device AQI (US-EPA)',
+          aqi: indianAqi.aqi,
+          aqiCategory: indianAqi.category ?? 'Unavailable',
+          aqiDominant: indianAqi.dominant,
           aqiTrend: null,
           gasIndex: measurement(state['gas_index'], max: 1000),
           // v2 control fields are inert for legacy (never shown or written; the

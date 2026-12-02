@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/device.dart';
 import '../utils/aqi_utils.dart';
+import '../utils/cpcb_aqi.dart';
 
 class DeviceCardWidget extends StatelessWidget {
   final Device device;
@@ -20,7 +21,10 @@ class DeviceCardWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = aqiColor(device.snapshot.aqi);
+    final color = device.snapshot.isLegacy
+        ? cpcbCategoryColor(
+            device.snapshot.aqi == null ? null : device.snapshot.aqiCategory)
+        : aqiColor(device.snapshot.aqi);
     final online = device.online;
 
     return AnimatedScale(

@@ -2,13 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/device_snapshot.dart';
 import '../models/legacy_telemetry.dart';
-import '../models/telemetry_reading.dart';
 import '../state/device_state.dart';
 import '../widgets/aqi_indicator.dart';
 import '../widgets/history_chart.dart';
+import '../widgets/legacy_history_chart.dart';
 import '../widgets/section_header.dart';
 import 'control_panel_screen.dart';
-import 'history_screen.dart';
 
 String measurementLabel(num? value, String unit) {
   if (value == null) return 'Unavailable';
@@ -24,7 +23,7 @@ class DeviceDashboardScreen extends ConsumerWidget {
     if (device == null) return const Center(child: Text('No device selected.'));
     final s = device.snapshot;
     final history = ref.watch(selectedDeviceHistoryProvider);
-    if (s.isLegacy) return _LegacyDashboard(snapshot: s, history: history);
+    if (s.isLegacy) return _LegacyDashboard(snapshot: s);
     return ListView(padding: const EdgeInsets.all(16), children: [
       if (s.isTestData)
         const Text('SIMULATED TEST DATA', key: Key('test-data-label')),
@@ -122,13 +121,13 @@ class _MetricCard extends StatelessWidget {
 
 /// Dashboard for legacy ESP1 firmware state (no event_id, uptime clock).
 /// Telemetry v2 devices never reach this widget.
-class _LegacyDashboard extends StatelessWidget {
+class _LegacyDashboard extends ConsumerWidget {
   final DeviceSnapshot snapshot;
-  final AsyncValue<List<TelemetryReading>> history;
-  const _LegacyDashboard({required this.snapshot, required this.history});
+  const _LegacyDashboard({required this.snapshot});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final history = ref.watch(selectedDeviceHistoryBucketsProvider);
     final s = snapshot;
     final age = s.appReceivedAge;
     // Post-reboot zeros (contract §4.3) are shown as warm-up, not as values;
@@ -189,24 +188,14 @@ class _LegacyDashboard extends StatelessWidget {
           padded: false,
           note: "Change the mode on the Control tab or with the unit's buttons."),
       _LegacyPredictionCard(snapshot: s, prediction: s.legacyPrediction),
-      const SectionHeader(title: 'Measured PM2.5 history'),
+      const SectionHeader(title: 'PM2.5, last hour'),
       history.when(
-          data: (rows) => rows.isEmpty
-              ? const Text(legacyNoHistoryMessage,
-                  key: Key('legacy-no-history'))
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                      const Text(legacyOlderHistoryNote),
-                      HistoryChart(
-                          label: 'PM2.5 (µg/m³)',
-                          points: rows,
-                          metric: 'pm25',
-                          color: Colors.orangeAccent),
-                    ]),
+          data: (buckets) =>
+              LegacyHistoryView(buckets: buckets, compact: true),
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (_, __) => const Text(legacyNoHistoryMessage,
-              key: Key('legacy-no-history'))),
+          error: (_, __) => const Text(
+              'History unavailable — check your connection or access.',
+              key: Key('legacy-history-error'))),
     ]);
   }
 }
@@ -291,19 +280,12 @@ class _LegacyPredictionCard extends StatelessWidget {
                               color: _statusColor(p.tpf[param]!.status)),
                         ),
                         const SizedBox(width: 8),
-                        if (p.tpf[param]!.status == 'APPROACHING' &&
-                            p.tpf[param]!.etaMinutes != null)
+                        if ((p.tpf[param]!.status == 'APPROACHING' &&
+                                p.tpf[param]!.etaMinutes != null) ||
+                            p.tpf[param]!.status == 'EXCEEDED')
                           Expanded(
                             child: Text(
-                              'reaches limit in '
-                              '~${p.tpf[param]!.etaMinutes} min',
-                              key: Key('tpf-detail-$param'),
-                            ),
-                          )
-                        else if (p.tpf[param]!.status == 'EXCEEDED')
-                          Expanded(
-                            child: Text(
-                              'Above limit',
+                              legacyAlertText(param, p.tpf[param]!),
                               key: Key('tpf-detail-$param'),
                             ),
                           ),
@@ -315,19 +297,8 @@ class _LegacyPredictionCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(p!.reason!, key: const Key('prediction-reason')),
             ],
-            if (snapshot.forecast10 != null || snapshot.forecast30 != null) ...[
-              const SizedBox(height: 10),
-              const Text('Prototype trend estimate'),
-              if (snapshot.forecast10 != null)
-                Text('10-minute prototype trend estimate: ${snapshot.forecast10}',
-                    key: const Key('forecast-10')),
-              if (snapshot.forecast30 != null)
-                Text('30-minute prototype trend estimate: ${snapshot.forecast30}',
-                    key: const Key('forecast-30')),
-              if (snapshot.forecastAt != null)
-                Text('Estimate calculated: '
-                    '${snapshot.forecastAt!.toLocal().toIso8601String()}'),
-            ],
+            // aqi_10min / aqi_30min are deliberately not shown for legacy
+            // devices: the product AQI is the Indian AQI card above.
           ],
         ),
       ),

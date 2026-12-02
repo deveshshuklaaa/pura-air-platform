@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { parseLines, summarize } = require('../scripts/compare-summary');
+const { parseLines, summarize, maxSwitchesInWindow } = require('../scripts/compare-summary');
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'compare-sample.jsonl');
 const T0 = 1767225600000;
@@ -43,6 +43,29 @@ test('summary of the fixture (hand-worked numbers)', () => {
   assert.equal(s.acceptance.covered_at_least_1h, true);
   assert.equal(s.acceptance.no_stale_after_first_update, false);
   assert.equal(s.acceptance.fan_switches_ok, true);
+  // Switches at 1200, 3600, 11400 and 12000 s: no two are less than 600 s apart -> 1 in any 10 min.
+  assert.equal(s.max_fan_switches_any_10min, 1);
+  assert.equal(s.acceptance.fan_switches_10min_ok, true);
+});
+
+test('max fan switches in any 10 minutes: oscillation fixture fails the acceptance (> 6)', () => {
+  // test/fixtures/compare-oscillation.jsonl: 150 lines every 5 s. The fan flips on lines 1-8 (switches at
+  // 5, 10, ..., 40 s, like the 2 Dec warm-up echo), then stays OFF, then turns ON at 700 s.
+  const { rows, skipped } = parseLines(fs.readFileSync(path.join(__dirname, 'fixtures', 'compare-oscillation.jsonl'), 'utf8'));
+  assert.deepEqual([rows.length, skipped], [150, 0]);
+  const s = summarize(rows);
+  assert.equal(s.fan_switches, 9);
+  assert.equal(s.max_fan_switches_any_10min, 8); // 700 - 5 = 695 s >= 600 s: the last switch is outside
+  assert.equal(s.acceptance.criteria.max_fan_switches_any_10min, 6);
+  assert.equal(s.acceptance.fan_switches_10min_ok, false);
+  // Exactly 6 in a window passes; the window is half-open (600 s apart = different windows).
+  assert.equal(maxSwitchesInWindow([0, 1, 2, 3, 4, 5].map((k) => k * 60000)), 6);
+  assert.equal(maxSwitchesInWindow([0, 599999]), 2);
+  assert.equal(maxSwitchesInWindow([0, 600000]), 1);
+  assert.equal(maxSwitchesInWindow([]), 0);
+  const six = rows.slice(0, 7).concat(rows.slice(8).map((r) => ({ ...r, shadow_fan: r.t - rows[0].t >= 700000 }))); // lines 0-6 + steady
+  assert.equal(summarize(six).max_fan_switches_any_10min, 6);
+  assert.equal(summarize(six).acceptance.fan_switches_10min_ok, true);
 });
 
 test('P2 logs without `reason` fall back to reasons[0]; empty input is safe', () => {

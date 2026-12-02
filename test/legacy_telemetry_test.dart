@@ -1,15 +1,19 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pura_air/models/device.dart';
+import 'package:pura_air/models/history_bucket.dart';
 import 'package:pura_air/models/legacy_telemetry.dart';
 import 'package:pura_air/models/telemetry_reading.dart';
 import 'package:pura_air/screens/device_dashboard_screen.dart';
 import 'package:pura_air/screens/history_screen.dart';
 import 'package:pura_air/state/device_state.dart';
+import 'package:pura_air/utils/cpcb_aqi.dart';
 import 'package:pura_air/widgets/history_chart.dart';
+import 'package:pura_air/widgets/legacy_history_chart.dart';
 
 Map<String, dynamic> _load(String path) =>
     jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
@@ -247,8 +251,12 @@ void main() {
       expect(device.snapshot.pm25Avg, v2State['pm25']);
       expect(device.snapshot.pm10, v2State['pm10']);
       expect(device.snapshot.mq135Raw, v2State['mq135_raw']);
-      expect(device.snapshot.aqi, v2State['aqi'],
-          reason: 'legacy device AQI maps integer 0..500 from state.aqi');
+      // Indian AQI (CPCB) from the live PM; the firmware's state.aqi is ignored.
+      final expected = cpcbAqi(pm25: v2State['pm25'], pm10: v2State['pm10']);
+      expect(expected.aqi, isNotNull);
+      expect(device.snapshot.aqi, expected.aqi);
+      expect(device.snapshot.aqiCategory, expected.category);
+      expect(device.snapshot.aqiDominant, expected.dominant);
     });
     test('fresh uses app receipt time; errors and staleness are offline', () {
       final tracker = trackerAfter(3);
@@ -323,11 +331,14 @@ void main() {
 
   group('widgets', () {
     Widget harness(Widget screen, Device device,
-            {Stream<List<TelemetryReading>>? history}) =>
+            {Stream<List<TelemetryReading>>? history,
+            Stream<List<HistoryBucket>>? buckets}) =>
         ProviderScope(overrides: [
           selectedDeviceProvider.overrideWithValue(device),
           selectedDeviceHistoryProvider.overrideWith(
               (ref) => history ?? Stream.value(<TelemetryReading>[])),
+          selectedDeviceHistoryBucketsProvider.overrideWith(
+              (ref) => buckets ?? Stream.value(<HistoryBucket>[])),
         ], child: MaterialApp(home: Scaffold(body: screen)));
     Future<void> tall(WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(800, 3000));
@@ -383,11 +394,13 @@ void main() {
       expect(find.byKey(const Key('metric-pm1')), findsOneWidget);
       expect(find.byKey(const Key('forecast-10')), findsNothing);
       expect(find.textContaining('forecast'), findsNothing);
-      expect(find.text(legacyNoHistoryMessage), findsOneWidget);
+      expect(find.text(legacyHistoryEmptyMessage), findsOneWidget);
+      expect(find.textContaining('current firmware'), findsNothing);
       expect(find.byType(HistoryChart), findsNothing);
+      expect(find.byType(LegacyHistoryChart), findsNothing);
     });
 
-    testWidgets('legacy dashboard: fresh receipt age, gated trend, then stale',
+    testWidgets('legacy dashboard: fresh receipt age, aqi trend hidden, then stale',
         (tester) async {
       await tall(tester);
       final tracker = trackerAfter(3);
@@ -406,11 +419,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Updated 12s ago (app receipt time)'), findsOneWidget);
       expect(find.byKey(const Key('legacy-checking')), findsNothing);
-      expect(find.text('Prototype trend estimate'), findsOneWidget);
-      expect(find.text('10-minute prototype trend estimate: 70'),
-          findsOneWidget);
-      expect(find.text('30-minute prototype trend estimate: 74'),
-          findsOneWidget);
+      // aqi_10min / aqi_30min are never shown for legacy devices.
+      expect(find.textContaining('trend estimate'), findsNothing);
+      expect(find.byKey(const Key('forecast-10')), findsNothing);
       expect(find.text('SMART mode, prediction offline: fan not being controlled'),
           findsOneWidget);
       expect(find.text('Fan controlled by prediction'), findsNothing);
@@ -424,25 +435,154 @@ void main() {
       expect(find.textContaining('Stale / offline'), findsOneWidget);
       expect(find.text('Updated 3m 0s ago (app receipt time)'),
           findsOneWidget);
-      // calculated_at is now 4 min 48 s old: still within 15 min.
-      expect(find.text('Prototype trend estimate'), findsOneWidget);
+      expect(find.textContaining('trend estimate'), findsNothing);
     });
 
-    testWidgets('legacy history screen: explicit state for empty and error',
+    testWidgets('legacy history screen: empty state and error state',
         (tester) async {
       final device = mapLegacy(tracker: trackerAfter(1));
       await tester.pumpWidget(harness(const HistoryScreen(), device));
       await tester.pumpAndSettle();
-      expect(find.text(legacyNoHistoryMessage), findsOneWidget);
+      expect(
+          find.text(
+              'No history yet: history is recorded while the prediction service runs'),
+          findsOneWidget);
+      expect(find.textContaining('current firmware'), findsNothing);
       expect(find.text('No measured history yet.'), findsNothing);
-      expect(find.byType(HistoryChart), findsNothing);
+      expect(find.byType(LegacyHistoryChart), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpWidget(harness(const HistoryScreen(), device,
-          history: Stream.error(StateError('permission-denied'))));
+          buckets: Stream.error(StateError('permission-denied'))));
       await tester.pumpAndSettle();
-      expect(find.text(legacyNoHistoryMessage), findsOneWidget);
-      expect(find.textContaining('History unavailable'), findsNothing);
+      expect(find.byKey(const Key('legacy-history-error')), findsOneWidget);
+      expect(find.text(legacyHistoryEmptyMessage), findsNothing);
+    });
+
+    // Fixture docs as written by backend/history.js, ending one minute ago.
+    List<HistoryBucket> fixtureBuckets(DateTime now, {int minutes = 90}) {
+      final end = DateTime.fromMillisecondsSinceEpoch(
+          now.millisecondsSinceEpoch ~/ 60000 * 60000);
+      return [
+        for (var m = minutes; m >= 1; m--)
+          if (m != 30 && m != 31) // a 2-minute outage
+            HistoryBucket.parse({
+              'timestamp':
+                  end.subtract(Duration(minutes: m)).millisecondsSinceEpoch,
+              'pm1': 10,
+              'pm25': 20 + (m % 20) * 3,
+              'pm10': 40 + (m % 20) * 4,
+              'co2': 600 + m,
+              'temperature': 26.5,
+              'humidity': 50,
+              'pm25_max': 80,
+              'pm10_max': 120,
+              'aqi_in': 70,
+              'aqi_in_category': 'Satisfactory',
+              'fan_on_fraction': 0.5,
+              'mist_on_fraction': 0,
+              'pm_excluded_fraction': 0,
+              'samples': 12,
+              'source': 'prediction-service',
+            })!,
+      ];
+    }
+
+    testWidgets(
+        'legacy history screen: PM2.5 / PM10 / CO2 charts with action lines, ranges',
+        (tester) async {
+      await tall(tester);
+      final buckets = fixtureBuckets(DateTime.now());
+      await tester.pumpWidget(harness(
+          const HistoryScreen(), mapLegacy(tracker: trackerAfter(3)),
+          buckets: Stream.value(buckets)));
+      await tester.pumpAndSettle();
+      for (final m in ['pm25', 'pm10', 'co2']) {
+        expect(find.byKey(Key('history-chart-$m')), findsOneWidget, reason: m);
+      }
+      expect(find.byKey(const Key('legacy-history-note')), findsOneWidget);
+      LineChartData chartData(String metric) => tester
+          .widget<LineChart>(find.descendant(
+              of: find.byKey(Key('history-chart-$metric')),
+              matching: find.byType(LineChart)))
+          .data;
+      expect(chartData('pm25').extraLinesData.horizontalLines.single.y, 60);
+      expect(chartData('pm10').extraLinesData.horizontalLines.single.y, 100);
+      expect(chartData('co2').extraLinesData.horizontalLines, isEmpty);
+      // CPCB bands shaded on PM only (toggle on by default).
+      expect(chartData('pm25').rangeAnnotations.horizontalRangeAnnotations,
+          isNotEmpty);
+      expect(chartData('co2').rangeAnnotations.horizontalRangeAnnotations,
+          isEmpty);
+      // 1 h range: minutes 1..59 ago minus the 2-minute outage; the outage
+      // breaks the line instead of being bridged.
+      final spots1h = chartData('pm25').lineBarsData.single.spots;
+      expect(spots1h.where((s) => !s.isNull()).length, 57);
+      expect(spots1h.where((s) => s.isNull()).length, 1);
+      expect(chartData('pm25').maxX, 60);
+
+      await tester.tap(find.byKey(const Key('history-range-6h')));
+      await tester.pumpAndSettle();
+      expect(chartData('pm25').maxX, 360);
+      expect(
+          chartData('pm25')
+              .lineBarsData
+              .single
+              .spots
+              .where((s) => !s.isNull())
+              .length,
+          88);
+
+      await tester.tap(find.byKey(const Key('history-bands')));
+      await tester.pumpAndSettle();
+      expect(chartData('pm25').rangeAnnotations.horizontalRangeAnnotations,
+          isEmpty);
+    });
+
+    testWidgets(
+        'legacy history: older records only -> range empty note, then 6 h shows them',
+        (tester) async {
+      await tall(tester);
+      final old = fixtureBuckets(
+          DateTime.now().subtract(const Duration(hours: 3)),
+          minutes: 10);
+      await tester.pumpWidget(harness(
+          const HistoryScreen(), mapLegacy(tracker: trackerAfter(3)),
+          buckets: Stream.value(old)));
+      await tester.pumpAndSettle();
+      expect(find.text('No history in the last 1 h.'), findsOneWidget);
+      expect(find.byType(LegacyHistoryChart), findsNothing);
+      await tester.tap(find.byKey(const Key('history-range-6h')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('history-chart-pm25')), findsOneWidget);
+    });
+
+    testWidgets('legacy dashboard: last-hour PM2.5 chart from history docs',
+        (tester) async {
+      await tall(tester);
+      await tester.pumpWidget(harness(
+          const DeviceDashboardScreen(), mapLegacy(tracker: trackerAfter(3)),
+          buckets: Stream.value(fixtureBuckets(DateTime.now()))));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('history-chart-pm25')), findsOneWidget);
+      expect(find.byKey(const Key('history-chart-pm10')), findsNothing);
+      expect(find.byKey(const Key('history-range-6h')), findsNothing);
+    });
+
+    test('HistoryBucket.parse: missing or malformed fields are null, never 0',
+        () {
+      final b = HistoryBucket.parse({
+        'timestamp': 1796220000000,
+        'pm25': null,
+        'pm10': 'x',
+        'co2': 612.5,
+        'aqi_in': null,
+        'samples': 12,
+      })!;
+      expect([b.pm25, b.pm10, b.aqiIn, b.co2, b.samples],
+          [null, null, null, 612.5, 12]);
+      expect(HistoryBucket.parse({'timestamp': '1796220000000'}), isNull);
+      expect(HistoryBucket.parse({'pm25': 10}), isNull);
     });
   });
 }

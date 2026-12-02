@@ -1,0 +1,701 @@
+{
+ "description": "Indian National AQI (CPCB breakpoints), PM2.5 + PM10 sub-indices. Shared by backend/test/cpcb-aqi.test.js and test/cpcb_aqi_test.dart. Severe-band BPHi assumed 380 (PM2.5) and 510 (PM10); gap values use the upper band at its BPLo; missing -> null; dominant ties -> pm25.",
+ "cases": [
+  {
+   "name": "pm25 edge 0",
+   "pm25": 0,
+   "pm10": null,
+   "expected": {
+    "aqi": 0,
+    "category": "Good",
+    "dominant": "pm25",
+    "pm25_index": 0,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 30",
+   "pm25": 30,
+   "pm10": null,
+   "expected": {
+    "aqi": 50,
+    "category": "Good",
+    "dominant": "pm25",
+    "pm25_index": 50,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 31",
+   "pm25": 31,
+   "pm10": null,
+   "expected": {
+    "aqi": 51,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 51,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 60",
+   "pm25": 60,
+   "pm10": null,
+   "expected": {
+    "aqi": 100,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 100,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 61",
+   "pm25": 61,
+   "pm10": null,
+   "expected": {
+    "aqi": 101,
+    "category": "Moderately polluted",
+    "dominant": "pm25",
+    "pm25_index": 101,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 90",
+   "pm25": 90,
+   "pm10": null,
+   "expected": {
+    "aqi": 200,
+    "category": "Moderately polluted",
+    "dominant": "pm25",
+    "pm25_index": 200,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 91",
+   "pm25": 91,
+   "pm10": null,
+   "expected": {
+    "aqi": 201,
+    "category": "Poor",
+    "dominant": "pm25",
+    "pm25_index": 201,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 120",
+   "pm25": 120,
+   "pm10": null,
+   "expected": {
+    "aqi": 300,
+    "category": "Poor",
+    "dominant": "pm25",
+    "pm25_index": 300,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 121",
+   "pm25": 121,
+   "pm10": null,
+   "expected": {
+    "aqi": 301,
+    "category": "Very poor",
+    "dominant": "pm25",
+    "pm25_index": 301,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 250",
+   "pm25": 250,
+   "pm10": null,
+   "expected": {
+    "aqi": 400,
+    "category": "Very poor",
+    "dominant": "pm25",
+    "pm25_index": 400,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 251",
+   "pm25": 251,
+   "pm10": null,
+   "expected": {
+    "aqi": 401,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 401,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 edge 380",
+   "pm25": 380,
+   "pm10": null,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 500,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 15",
+   "pm25": 15,
+   "pm10": null,
+   "expected": {
+    "aqi": 25,
+    "category": "Good",
+    "dominant": "pm25",
+    "pm25_index": 25,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 45",
+   "pm25": 45,
+   "pm10": null,
+   "expected": {
+    "aqi": 75,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 75,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 75",
+   "pm25": 75,
+   "pm10": null,
+   "expected": {
+    "aqi": 149,
+    "category": "Moderately polluted",
+    "dominant": "pm25",
+    "pm25_index": 149,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 105",
+   "pm25": 105,
+   "pm10": null,
+   "expected": {
+    "aqi": 249,
+    "category": "Poor",
+    "dominant": "pm25",
+    "pm25_index": 249,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 185",
+   "pm25": 185,
+   "pm10": null,
+   "expected": {
+    "aqi": 350,
+    "category": "Very poor",
+    "dominant": "pm25",
+    "pm25_index": 350,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 mid 315.5",
+   "pm25": 315.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 451,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 451,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 gap 30.5",
+   "pm25": 30.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 51,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 51,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 gap 60.5",
+   "pm25": 60.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 101,
+    "category": "Moderately polluted",
+    "dominant": "pm25",
+    "pm25_index": 101,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 gap 90.5",
+   "pm25": 90.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 201,
+    "category": "Poor",
+    "dominant": "pm25",
+    "pm25_index": 201,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 gap 120.5",
+   "pm25": 120.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 301,
+    "category": "Very poor",
+    "dominant": "pm25",
+    "pm25_index": 301,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 gap 250.5",
+   "pm25": 250.5,
+   "pm10": null,
+   "expected": {
+    "aqi": 401,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 401,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 above top 380.1",
+   "pm25": 380.1,
+   "pm10": null,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 500,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 above top 500",
+   "pm25": 500,
+   "pm10": null,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 500,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 above top 1000",
+   "pm25": 1000,
+   "pm10": null,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm25",
+    "pm25_index": 500,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm10 edge 0",
+   "pm25": null,
+   "pm10": 0,
+   "expected": {
+    "aqi": 0,
+    "category": "Good",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 0
+   }
+  },
+  {
+   "name": "pm10 edge 50",
+   "pm25": null,
+   "pm10": 50,
+   "expected": {
+    "aqi": 50,
+    "category": "Good",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 50
+   }
+  },
+  {
+   "name": "pm10 edge 51",
+   "pm25": null,
+   "pm10": 51,
+   "expected": {
+    "aqi": 51,
+    "category": "Satisfactory",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 51
+   }
+  },
+  {
+   "name": "pm10 edge 100",
+   "pm25": null,
+   "pm10": 100,
+   "expected": {
+    "aqi": 100,
+    "category": "Satisfactory",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 100
+   }
+  },
+  {
+   "name": "pm10 edge 101",
+   "pm25": null,
+   "pm10": 101,
+   "expected": {
+    "aqi": 101,
+    "category": "Moderately polluted",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 101
+   }
+  },
+  {
+   "name": "pm10 edge 250",
+   "pm25": null,
+   "pm10": 250,
+   "expected": {
+    "aqi": 200,
+    "category": "Moderately polluted",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 200
+   }
+  },
+  {
+   "name": "pm10 edge 251",
+   "pm25": null,
+   "pm10": 251,
+   "expected": {
+    "aqi": 201,
+    "category": "Poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 201
+   }
+  },
+  {
+   "name": "pm10 edge 350",
+   "pm25": null,
+   "pm10": 350,
+   "expected": {
+    "aqi": 300,
+    "category": "Poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 300
+   }
+  },
+  {
+   "name": "pm10 edge 351",
+   "pm25": null,
+   "pm10": 351,
+   "expected": {
+    "aqi": 301,
+    "category": "Very poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 301
+   }
+  },
+  {
+   "name": "pm10 edge 430",
+   "pm25": null,
+   "pm10": 430,
+   "expected": {
+    "aqi": 400,
+    "category": "Very poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 400
+   }
+  },
+  {
+   "name": "pm10 edge 431",
+   "pm25": null,
+   "pm10": 431,
+   "expected": {
+    "aqi": 401,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 401
+   }
+  },
+  {
+   "name": "pm10 edge 510",
+   "pm25": null,
+   "pm10": 510,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 500
+   }
+  },
+  {
+   "name": "pm10 mid 25",
+   "pm25": null,
+   "pm10": 25,
+   "expected": {
+    "aqi": 25,
+    "category": "Good",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 25
+   }
+  },
+  {
+   "name": "pm10 mid 75",
+   "pm25": null,
+   "pm10": 75,
+   "expected": {
+    "aqi": 75,
+    "category": "Satisfactory",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 75
+   }
+  },
+  {
+   "name": "pm10 mid 175",
+   "pm25": null,
+   "pm10": 175,
+   "expected": {
+    "aqi": 150,
+    "category": "Moderately polluted",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 150
+   }
+  },
+  {
+   "name": "pm10 mid 300",
+   "pm25": null,
+   "pm10": 300,
+   "expected": {
+    "aqi": 250,
+    "category": "Poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 250
+   }
+  },
+  {
+   "name": "pm10 mid 390",
+   "pm25": null,
+   "pm10": 390,
+   "expected": {
+    "aqi": 350,
+    "category": "Very poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 350
+   }
+  },
+  {
+   "name": "pm10 mid 470",
+   "pm25": null,
+   "pm10": 470,
+   "expected": {
+    "aqi": 450,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 450
+   }
+  },
+  {
+   "name": "pm10 gap 50.5",
+   "pm25": null,
+   "pm10": 50.5,
+   "expected": {
+    "aqi": 51,
+    "category": "Satisfactory",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 51
+   }
+  },
+  {
+   "name": "pm10 gap 100.5",
+   "pm25": null,
+   "pm10": 100.5,
+   "expected": {
+    "aqi": 101,
+    "category": "Moderately polluted",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 101
+   }
+  },
+  {
+   "name": "pm10 gap 250.5",
+   "pm25": null,
+   "pm10": 250.5,
+   "expected": {
+    "aqi": 201,
+    "category": "Poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 201
+   }
+  },
+  {
+   "name": "pm10 gap 350.5",
+   "pm25": null,
+   "pm10": 350.5,
+   "expected": {
+    "aqi": 301,
+    "category": "Very poor",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 301
+   }
+  },
+  {
+   "name": "pm10 gap 430.5",
+   "pm25": null,
+   "pm10": 430.5,
+   "expected": {
+    "aqi": 401,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 401
+   }
+  },
+  {
+   "name": "pm10 above top 510.1",
+   "pm25": null,
+   "pm10": 510.1,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 500
+   }
+  },
+  {
+   "name": "pm10 above top 800",
+   "pm25": null,
+   "pm10": 800,
+   "expected": {
+    "aqi": 500,
+    "category": "Severe",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 500
+   }
+  },
+  {
+   "name": "both: pm25 dominant",
+   "pm25": 50,
+   "pm10": 75.4,
+   "expected": {
+    "aqi": 83,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 83,
+    "pm10_index": 75
+   }
+  },
+  {
+   "name": "both: pm10 dominant",
+   "pm25": 20,
+   "pm10": 120,
+   "expected": {
+    "aqi": 114,
+    "category": "Moderately polluted",
+    "dominant": "pm10",
+    "pm25_index": 33,
+    "pm10_index": 114
+   }
+  },
+  {
+   "name": "both: tie -> pm25",
+   "pm25": 60,
+   "pm10": 100,
+   "expected": {
+    "aqi": 100,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 100,
+    "pm10_index": 100
+   }
+  },
+  {
+   "name": "2 Dec typical",
+   "pm25": 36,
+   "pm10": 55,
+   "expected": {
+    "aqi": 59,
+    "category": "Satisfactory",
+    "dominant": "pm25",
+    "pm25_index": 59,
+    "pm10_index": 55
+   }
+  },
+  {
+   "name": "missing both",
+   "pm25": null,
+   "pm10": null,
+   "expected": {
+    "aqi": null,
+    "category": null,
+    "dominant": null,
+    "pm25_index": null,
+    "pm10_index": null
+   }
+  },
+  {
+   "name": "pm25 negative, pm10 ok",
+   "pm25": -1,
+   "pm10": 40,
+   "expected": {
+    "aqi": 40,
+    "category": "Good",
+    "dominant": "pm10",
+    "pm25_index": null,
+    "pm10_index": 40
+   }
+  },
+  {
+   "name": "pm25 NaN-like (string) treated as missing",
+   "pm25": "12",
+   "pm10": null,
+   "expected": {
+    "aqi": null,
+    "category": null,
+    "dominant": null,
+    "pm25_index": null,
+    "pm10_index": null
+   }
+  }
+ ]
+}

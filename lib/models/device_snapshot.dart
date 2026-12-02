@@ -5,6 +5,10 @@ class DeviceSnapshot {
   final int? aqi, aqiTrend, forecast10, forecast30;
   final int? mq135Raw;
   final String aqiCategory;
+
+  /// Legacy only: dominant pollutant of the Indian AQI estimate ('pm25' or
+  /// 'pm10'), null when unavailable.
+  final String? aqiDominant;
   final int fanLevel;
   final bool mist, isTestData, loading;
   final String mode;
@@ -56,6 +60,7 @@ class DeviceSnapshot {
       this.mq135Raw,
       required this.aqi,
       required this.aqiCategory,
+      this.aqiDominant,
       required this.aqiTrend,
       required this.gasIndex,
       required this.fanLevel,
@@ -106,6 +111,7 @@ class DeviceSnapshot {
           mq135Raw: mq135Raw ?? this.mq135Raw,
           aqi: aqi ?? this.aqi,
           aqiCategory: aqiCategory ?? this.aqiCategory,
+          aqiDominant: aqiDominant,
           aqiTrend: aqiTrend ?? this.aqiTrend,
           gasIndex: gasIndex ?? this.gasIndex,
           fanLevel: fanLevel ?? this.fanLevel,

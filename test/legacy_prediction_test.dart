@@ -167,12 +167,14 @@ void main() {
       expect(find.text('APPROACHING'), findsOneWidget);
       expect(find.text('CLEAR'), findsOneWidget);
       expect(find.text('EXCEEDED'), findsOneWidget);
-      expect(find.text('reaches limit in ~3 min'), findsOneWidget);
-      expect(find.text('Above limit'), findsOneWidget);
+      // PM texts use CPCB category names; CO2 has none.
+      expect(find.text('PM2.5 reaches Moderately polluted in ~3 min'), findsOneWidget);
+      expect(find.text('CO₂: above limit'), findsOneWidget);
       expect(find.text('fan on: pm25 APPROACHING'), findsOneWidget);
-      expect(find.text('Prototype trend estimate'), findsOneWidget);
-      expect(find.text('10-minute prototype trend estimate: 65'), findsOneWidget);
-      expect(find.text('30-minute prototype trend estimate: 82'), findsOneWidget);
+      // aqi_10min / aqi_30min are present in the payload but never shown.
+      expect(find.textContaining('trend estimate'), findsNothing);
+      expect(find.byKey(const Key('forecast-10')), findsNothing);
+      expect(find.byKey(const Key('forecast-30')), findsNothing);
     });
 
     testWidgets('offline (> 90s) and non-SMART advisory banner; missing fields hidden', (tester) async {
@@ -194,7 +196,7 @@ void main() {
 
       expect(find.text('Prediction offline (last update 4m ago)'), findsOneWidget);
       expect(find.text('Prediction advisory only (mode: ECO)'), findsOneWidget);
-      expect(find.textContaining('reaches limit'), findsNothing);
+      expect(find.textContaining('reaches'), findsNothing);
       expect(find.textContaining('~0 min'), findsNothing);
       expect(find.byKey(const Key('forecast-10')), findsNothing);
       expect(find.byKey(const Key('prediction-reason')), findsNothing);
@@ -232,7 +234,7 @@ void main() {
       expect(find.text('Fan controlled by prediction'), findsNothing);
     });
 
-    testWidgets('display rounding (legacy only, display only) and Device AQI card', (tester) async {
+    testWidgets('display rounding (legacy only, display only) and Indian AQI card', (tester) async {
       await tester.binding.setSurfaceSize(const Size(800, 3000));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
@@ -250,14 +252,24 @@ void main() {
       // Display-only: snapshot keeps exact raw numbers.
       expect(fractional.snapshot.co2, 642.7);
       expect(fractional.snapshot.pm25Avg, 19.6);
-      expect(fractional.snapshot.aqi, 123);
+      // Indian AQI from live PM (PM2.5 19.6 -> 33, PM10 44.2 -> 44); the
+      // firmware's state.aqi (123) is ignored.
+      expect(fractional.snapshot.aqi, 44);
+      expect(fractional.snapshot.aqiCategory, 'Good');
+      expect(fractional.snapshot.aqiDominant, 'pm10');
 
       await tester.pumpWidget(harness(fractional));
       await tester.pumpAndSettle();
 
-      expect(find.text('Device AQI (US-EPA scale, instantaneous)'), findsOneWidget);
+      expect(find.text('Indian AQI (CPCB breakpoints, estimate)'), findsOneWidget);
+      expect(find.textContaining('US-EPA'), findsNothing);
       expect(find.text('PURA particulate indicator (prototype)'), findsNothing);
-      expect(tester.widget<Text>(find.byKey(const Key('particulate-indicator'))).data, '123');
+      expect(find.byKey(const Key('particulate-indicator')), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const Key('indian-aqi-value'))).data, '44');
+      expect(tester.widget<Text>(find.byKey(const Key('indian-aqi-category'))).data, 'Good');
+      expect(tester.widget<Text>(find.byKey(const Key('indian-aqi-dominant'))).data, 'Dominant pollutant: PM10');
+      expect(find.text('Official AQI uses 24-h averages; this is a live estimate'), findsOneWidget);
+      expect(find.text('123'), findsNothing);
       expect(tester.widget<Text>(find.byKey(const Key('metric-co2'))).data, '643 ppm');
       expect(tester.widget<Text>(find.byKey(const Key('metric-humidity'))).data, '49 %');
       expect(tester.widget<Text>(find.byKey(const Key('metric-temperature'))).data, '27.0 °C');
@@ -265,15 +277,20 @@ void main() {
       expect(tester.widget<Text>(find.byKey(const Key('metric-pm25'))).data, '20 µg/m³');
       expect(tester.widget<Text>(find.byKey(const Key('metric-pm10'))).data, '44 µg/m³');
 
-      // Invalid/non-integer/out-of-range state.aqi shows Unavailable.
-      for (final badAqi in [null, -1, 501, 67.5, '67']) {
-        final bad = makeLegacyDevice(state: legacyState(extra: {'aqi': badAqi}));
-        expect(bad.snapshot.aqi, isNull, reason: 'aqi=$badAqi');
+      // The firmware AQI never reaches the display, whatever its value.
+      for (final deviceAqi in [null, -1, 501, 67.5, '67', 300]) {
+        final d = makeLegacyDevice(state: legacyState(extra: {'aqi': deviceAqi, 'pm25': 75, 'pm10': 40}));
+        expect(d.snapshot.aqi, 149, reason: 'aqi=$deviceAqi');
+        expect(d.snapshot.aqiCategory, 'Moderately polluted');
       }
+      // Missing PM -> Unavailable, never 0.
       await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pumpWidget(harness(makeLegacyDevice(state: legacyState(extra: {'aqi': 501}))));
+      final noPm = makeLegacyDevice(state: legacyState(extra: {'aqi': 50, 'pm25': null, 'pm10': null}));
+      expect(noPm.snapshot.aqi, isNull);
+      await tester.pumpWidget(harness(noPm));
       await tester.pumpAndSettle();
-      expect(tester.widget<Text>(find.byKey(const Key('particulate-indicator'))).data, 'Unavailable');
+      expect(tester.widget<Text>(find.byKey(const Key('indian-aqi-value'))).data, 'Unavailable');
+      expect(find.byKey(const Key('indian-aqi-category')), findsNothing);
     });
   });
 
@@ -314,7 +331,7 @@ void main() {
           prediction: pred(at: t1, pm25: 'APPROACHING', eta: 180),
           now: t1);
       expect(sent, hasLength(1));
-      expect(sent.last.body, 'PM2.5 reaches limit in ~3 min');
+      expect(sent.last.body, 'PM2.5 reaches Moderately polluted in ~3 min');
 
       // Repeated APPROACHING -> no duplicate.
       final t2 = t1.add(const Duration(seconds: 30));
@@ -345,7 +362,7 @@ void main() {
           prediction: pred(at: t5, pm25: 'EXCEEDED'),
           now: t5);
       expect(sent, hasLength(2));
-      expect(sent.last.body, 'PM2.5: Above limit');
+      expect(sent.last.body, 'PM2.5: Moderately polluted (above 60 µg/m³)');
 
       // Ventilate alert -> notifies once, suppressed if re-triggered within 15 min.
       final t6 = t1.add(const Duration(minutes: 8));
@@ -414,7 +431,7 @@ void main() {
       ]);
       await tester.pump();
       expect(sent, hasLength(2));
-      expect(sent[0], contains('Above limit'));
+      expect(sent[0], contains('Moderately polluted'));
       expect(sent[1], contains('Ventilate'));
     });
   });

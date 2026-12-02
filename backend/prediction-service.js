@@ -14,6 +14,10 @@
 //   --i-approve-live-forecast. Mist is refused in live mode unless --i-approve-live-mist.
 // - Refuses to start (exit 2, Firebase never loaded) without --device, a mode and its approval flags.
 // - Never logs credentials, the database URL or payloads. Status lines carry state words only.
+// - History (FINAL-2): each completed minute is written as one Firestore doc
+//   devices/<id>/history/<bucket_start_ms> through writeHistoryGuarded() in history.js, which allows
+//   exactly HISTORY_WRITE_PATH (devices/<id>/history/<numeric id>). Failed writes are retried on later
+//   ticks with one log line per failure. History accrues only while this service runs.
 // - Without dev1's ESP1 staleness patch (contract §7) a crashed live service leaves the relays in their
 //   last state; the shutdown write sets fan:false, mist:false on every active path.
 const fs = require('node:fs');
@@ -21,8 +25,9 @@ const path = require('node:path');
 const { cleanSamples, toTpfSamples } = require('./ingest-clean');
 const tpf = require('./tpf');
 const decision = require('./decision');
-const { calculateAqi } = require('./aqi');
+const { cpcbAqi } = require('./cpcb-aqi');
 const { buildForecast } = require('./forecast.js');
+const hist = require('./history');
 
 const WRITE_PATHS_BY_MODE = Object.freeze({
   shadow: Object.freeze(['devices/<id>/forecast_shadow']),
@@ -46,6 +51,10 @@ const HISTORY_MS = 30 * 60 * 1000;
 const FORECAST_POINTS = 60; // as durable-telemetry.js feeds buildForecast
 const TPF_PARAMETERS = ['pm25', 'pm10', 'co2'];
 const MAX_PAYLOAD_BYTES = 700;
+// The only other write path (both modes, Firestore): devices/<id>/history/<numeric id>, guarded in history.js.
+const HISTORY_WRITE_PATH = hist.HISTORY_WRITE_PATH;
+const HISTORY_GRACE_MS = 5000; // a minute is complete 5 s after it ends (its last upload has arrived)
+const HISTORY_MAX_PENDING = 180; // failed buckets kept for retry (3 h); older ones are dropped and logged
 const STATUS_CODES = Object.freeze({ CLEAR: 'CLEAR', APPROACHING: 'APPROACHING', EXCEEDED: 'EXCEEDED', INSUFFICIENT_DATA: 'NO_DATA' });
 
 function allowedWritePaths(mode, deviceId) {
@@ -113,11 +122,11 @@ function writeFileAtomic(file, text) {
   fs.renameSync(tmp, file);
 }
 
-// aqi_10min / aqi_30min from the existing buildForecast, on the backend AQI of clean, uncontaminated PM.
+// aqi_10min / aqi_30min from the existing buildForecast, on the Indian AQI (CPCB) of clean, uncontaminated PM.
 function aqiForecast(samples, now) {
   const points = samples
     .filter((s) => !s.pm_contaminated && !s.reboot_warmup && s.pm25 !== null && s.pm10 !== null)
-    .map((s) => ({ timestamp: s.t_ms, aqi: (calculateAqi({ pm25: s.pm25, pm10: s.pm10 }) || {}).aqi }))
+    .map((s) => ({ timestamp: s.t_ms, aqi: cpcbAqi({ pm25: s.pm25, pm10: s.pm10 }).aqi }))
     .filter((p) => typeof p.aqi === 'number')
     .slice(-FORECAST_POINTS);
   const f = points.length ? buildForecast(points, now, now) : null;
@@ -155,7 +164,7 @@ function compactPayload(d, outputs, aqi, t) {
 function createService(options) {
   const {
     deviceId, rtdb, mode = 'shadow', now = Date.now, recordingsDir = RECORDINGS_DIR, profilesDoc,
-    profileName = null, log = (line) => console.log(line), onStop = null,
+    profileName = null, log = (line) => console.log(line), onStop = null, historyStore = null,
   } = options;
   const targets = allowedWritePaths(mode, deviceId);
   const profile = profileName || profilesDoc.default_profile;
@@ -174,6 +183,12 @@ function createService(options) {
   let lastDecision = null;
   let unsubscribers = [];
   const timers = [];
+  // History buckets from the minute the service started; pending = completed but not yet written.
+  let historyFrom = null;
+  let lastHistoryBucket = -Infinity;
+  const historyPending = new Map();
+  let historyInFlight = null;
+  let historyResult = historyStore ? 'none' : 'off';
   // Freshness baseline (P2b): the first sensors snapshot after attaching is a baseline only.
   const link = { attachedAt: null, baseline: undefined, updateSeenAt: null };
 
@@ -208,7 +223,31 @@ function createService(options) {
     });
     policyState = d.nextPolicyState;
     const payload = compactPayload(d, outputs, aqiForecast(samples, t), t);
-    return { t, payload, d, outputs, latestClean };
+    return { t, payload, d, outputs, latestClean, samples };
+  }
+
+  // Queues every newly completed minute (on stop: every minute so far) and writes the queue.
+  function flushHistory(t, samples, { final = false } = {}) {
+    if (!historyStore || historyFrom === null || historyInFlight) return historyInFlight;
+    const beforeMs = final ? Infinity : hist.bucketStart(t - HISTORY_GRACE_MS); // minutes ended >= 5 s ago
+    for (const doc of hist.buildBuckets(samples, { fromMs: Math.max(historyFrom, lastHistoryBucket + 1), beforeMs })) {
+      historyPending.set(doc.timestamp, doc);
+      lastHistoryBucket = Math.max(lastHistoryBucket, doc.timestamp);
+    }
+    while (historyPending.size > HISTORY_MAX_PENDING) {
+      const oldest = Math.min(...historyPending.keys());
+      historyPending.delete(oldest);
+      log(`history_dropped bucket=${oldest}`);
+    }
+    if (!historyPending.size) return null;
+    const docs = [...historyPending.values()];
+    historyInFlight = Promise.all(docs.map((doc) => Promise.resolve()
+      .then(() => hist.writeHistoryGuarded(historyStore, deviceId, hist.historyDocPath(deviceId, doc.timestamp), doc))
+      .then(() => { if (historyPending.get(doc.timestamp) === doc) historyPending.delete(doc.timestamp); })
+      .catch((error) => { log(`history_write_fail bucket=${doc.timestamp} code=${error && error.code ? error.code : 'error'}`); })))
+      .then(() => { historyResult = historyPending.size ? `pending(${historyPending.size})` : 'ok'; })
+      .finally(() => { historyInFlight = null; });
+    return historyInFlight;
   }
 
   const signature = (p) => JSON.stringify([p.fan, p.mist, p.alerts]);
@@ -238,7 +277,7 @@ function createService(options) {
       }
       return stop();
     }
-    const { t, payload, d, outputs, latestClean } = evaluate();
+    const { t, payload, d, outputs, latestClean, samples } = evaluate();
     lastDecision = { t, fan: payload.fan, mist: payload.mist, latestClean };
     fs.mkdirSync(recordingsDir, { recursive: true });
     writeFileAtomic(policyFile, JSON.stringify(policyState));
@@ -254,7 +293,8 @@ function createService(options) {
       }])),
       alerts: d.alerts, reasons: d.reasons,
     })}\n`);
-    return publish(payload, t);
+    const writes = [publish(payload, t), flushHistory(t, samples)].filter(Boolean);
+    return writes.length ? Promise.all(writes) : null;
   }
 
   function statusLine() {
@@ -265,7 +305,7 @@ function createService(options) {
     else if (c) device = t - c.t_ms <= decisionCfg.device_stale_s * 1000 ? 'fresh' : 'stale';
     const line = `status mode=${mode} device=${device} last_counter=${c ? c.counter : '-'} `
       + `fan=${lastDecision ? (lastDecision.fan ? 'ON' : 'OFF') : '-'} mist=${lastDecision ? (lastDecision.mist ? 'ON' : 'OFF') : '-'} `
-      + `write=${lastWriteResult}`;
+      + `write=${lastWriteResult} history=${historyResult}`;
     log(line);
     return line;
   }
@@ -279,9 +319,11 @@ function createService(options) {
     policyState = loadPolicyState(policyFile);
     log(`prediction service starting mode=${mode} device=${deviceId} profile=${profile} mist_enabled=${decisionCfg.mist_enabled} `
       + `warm_start_events=${history.length}${warm.skipped ? ` skipped_lines=${warm.skipped}` : ''} `
-      + `targets=${targets.map((p) => p.split('/').pop()).join(',')}`);
+      + `targets=${targets.map((p) => p.split('/').pop()).join(',')} history=${historyStore ? 'on' : 'off'}`);
     const onError = (error) => log(`listener_error ${error && error.code ? error.code : 'error'}`);
     link.attachedAt = t;
+    historyFrom = hist.bucketStart(t);
+    lastHistoryBucket = -Infinity;
     link.baseline = undefined;
     link.updateSeenAt = null;
     unsubscribers = [
@@ -301,8 +343,11 @@ function createService(options) {
     for (const off of unsubscribers) off();
     unsubscribers = [];
     if (writeInFlight) await writeInFlight;
+    if (historyInFlight) await historyInFlight;
     const t = now();
     writeFileAtomic(policyFile, JSON.stringify(policyState));
+    const { samples } = cleanSamples(history, { settle_s: decisionCfg.settle_s });
+    await flushHistory(t, samples, { final: true });
     try {
       await writeAll({ fan: false, mist: false, calculated_at: t, alerts: [], reason: 'service stopping', v: decision.POLICY_VERSION });
       lastWriteResult = 'ok';
@@ -381,10 +426,13 @@ function main(argv = process.argv.slice(2)) {
     process.env.FIREBASE_SERVICE_ACCOUNT_PATH = defaultKey; // this process only
   }
   let rtdb;
+  let historyStore;
   try {
     // Loaded only after the approval gate so a refused start never initialises Firebase.
     const { initFirebase } = require('./firebase');
-    rtdb = firebaseAdapter(initFirebase().rtdb);
+    const fb = initFirebase();
+    rtdb = firebaseAdapter(fb.rtdb);
+    historyStore = hist.firestoreHistoryStore(fb.firestore);
   } catch (error) {
     console.error(`firebase init failed (${error && error.name ? error.name : 'error'}); check credentials and FIREBASE_DATABASE_URL`);
     return 1;
@@ -397,7 +445,7 @@ function main(argv = process.argv.slice(2)) {
     const hardExit = setTimeout(() => process.exit(1), 10000);
     service.stop().finally(() => { clearTimeout(hardExit); process.exit(0); });
   };
-  service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile, onStop: shutdown });
+  service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile, onStop: shutdown, historyStore });
   service.start();
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -410,7 +458,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  WRITE_PATHS_BY_MODE, FLAGS, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS, MAX_PAYLOAD_BYTES, STATUS_CODES,
+  WRITE_PATHS_BY_MODE, HISTORY_WRITE_PATH, FLAGS, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS, MAX_PAYLOAD_BYTES, STATUS_CODES,
   allowedWritePaths, writeGuarded, firebaseAdapter, loadRecentEvents, loadPolicyState, aqiForecast,
   alertCodes, compactPayload, createService, parseArgs, checkStart, main, recordingFile,
 };
