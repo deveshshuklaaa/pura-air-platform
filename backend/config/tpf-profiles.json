@@ -1,0 +1,37 @@
+{
+  "schema": "pura-tpf-profiles-v1",
+  "status": "PLACEHOLDER - owner must confirm every threshold below before any use outside synthetic tests",
+  "notes": [
+    "PLACEHOLDER defaults chosen only so the TPF engine and its tests can run. They are NOT validated, NOT regulatory limits and NOT product decisions.",
+    "Units: pm25 and pm10 in ug/m3 as reported by the PMS sensor (uncorrected); co2 in ppm (SCD4x).",
+    "warn is informational (shown to users); action is the level TPF forecasts toward and the level that triggers air treatment.",
+    "mq135 has no absolute thresholds: it is raw, uncalibrated ADC counts compared with its own 24 h rolling baseline (see mq135_experimental). Never interpret it as ppm.",
+    "Hardware context: fan and mist are ON/OFF relays (no speed control); HEPA and carbon filters are passive in the fan path (unverified)."
+  ],
+  "default_profile": "home",
+  "profiles": {
+    "home": {
+      "owner_must_confirm": true,
+      "pm25": { "warn": 25, "action": 35 },
+      "pm10": { "warn": 50, "action": 100 },
+      "co2": { "warn": 1000, "action": 1400 }
+    },
+    "classroom": {
+      "owner_must_confirm": true,
+      "pm25": { "warn": 20, "action": 35 },
+      "pm10": { "warn": 45, "action": 90 },
+      "co2": { "warn": 1000, "action": 1500 }
+    },
+    "office": {
+      "owner_must_confirm": true,
+      "pm25": { "warn": 20, "action": 35 },
+      "pm10": { "warn": 45, "action": 90 },
+      "co2": { "warn": 800, "action": 1200 }
+    }
+  },
+  "mq135_experimental": {
+    "owner_must_confirm": true,
+    "warn_ratio": 1.5,
+    "action_ratio": 2.0
+  }
+}

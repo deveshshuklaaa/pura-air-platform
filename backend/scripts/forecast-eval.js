@@ -6,6 +6,8 @@
 // Reads a local CSV/JSON file only; it never touches Firebase.
 const fs = require('node:fs');
 const { buildForecast } = require('../forecast');
+const tpfEngine = require('../tpf');
+const { makeSeries, ramp } = require('./tpf-scenarios');
 
 const MINUTE_MS = 60 * 1000;
 const DEFAULTS = Object.freeze({
@@ -154,6 +156,166 @@ function evaluate(rows, options = {}) {
   };
 }
 
+// --- Phase P1: threshold-proximity forecasting (TPF) versus a reactive baseline, SYNTHETIC ONLY ---
+//
+// Each policy turns a sample stream into activation times (inactive -> active). Scoring uses the
+// noise-free truth of the synthetic scenario:
+//   crossing      first sample time at which the truth is >= action (scenarios start below action)
+//   detected      the policy activates within [crossing - detectBeforeMs, crossing + detectAfterMs]
+//   lead time     crossing - first activation in that window (positive = before the exceedance)
+//   missed        a crossing with no activation in that window
+//   false alarm   an activation with no truth >= action within [activation, activation + confirmMs]
+// Numbers from these scenarios say nothing about real rooms; they compare policies on invented data.
+
+const TPF_EVAL_DEFAULTS = Object.freeze({
+  detectBeforeMs: 20 * MINUTE_MS,
+  detectAfterMs: 10 * MINUTE_MS,
+  confirmMs: 15 * MINUTE_MS,
+  reactiveDebounce: 3,
+});
+
+function tpfActivations(samples, parameter, thresholds, config = {}) {
+  let state = tpfEngine.initialHysteresis();
+  const activations = [];
+  for (const s of samples) {
+    const out = tpfEngine.evaluateParameter({ parameter, samples, now: s.t_ms, thresholds, config });
+    const next = tpfEngine.stepHysteresis(state, out, config);
+    if (next.active && !state.active) activations.push(s.t_ms);
+    state = next;
+  }
+  return activations;
+}
+
+// Reactive baseline: act only when the measured value is >= action, for `debounce` consecutive
+// valid samples (debounce 1 = act on any single sample); deactivate on the first valid sample below.
+// Uses the same valid/mist flags as TPF so both see identical inputs.
+function reactiveActivations(samples, action, debounce = 1) {
+  const activations = [];
+  let run = 0;
+  let active = false;
+  for (const s of samples) {
+    if (s.invalid === true || s.mist_contaminated === true || !finite(s.value)) continue;
+    if (s.value >= action) {
+      run += 1;
+      if (!active && run >= debounce) { active = true; activations.push(s.t_ms); }
+    } else {
+      run = 0;
+      active = false;
+    }
+  }
+  return activations;
+}
+
+function scoreActivations(activations, truths, action, options = {}) {
+  const o = { ...TPF_EVAL_DEFAULTS, ...options };
+  const hit = truths.find((p) => p.value >= action);
+  const crossing = hit ? hit.t_ms : null;
+  const exceedsWithin = (from, to) => truths.some((p) => p.t_ms >= from && p.t_ms <= to && p.value >= action);
+  const falseAlarms = activations.filter((a) => !exceedsWithin(a, a + o.confirmMs)).length;
+  let leadMs = null;
+  if (crossing !== null) {
+    const first = activations.find((a) => a >= crossing - o.detectBeforeMs && a <= crossing + o.detectAfterMs);
+    if (first !== undefined) leadMs = crossing - first;
+  }
+  return {
+    crossing_ms: crossing, events: crossing === null ? 0 : 1, detected: leadMs === null ? 0 : 1,
+    missed: crossing !== null && leadMs === null ? 1 : 0, lead_ms: leadMs,
+    activations: activations.length, false_alarms: falseAlarms,
+  };
+}
+
+// Synthetic scenario families. Seeds make every run reproducible.
+function tpfSyntheticScenarios(seedsPerCase = 5) {
+  const PM = { warn: 25, action: 35 }; // PLACEHOLDER (config/tpf-profiles.json, home)
+  const CO2 = { warn: 1000, action: 1400 };
+  const cases = [];
+  const add = (family, parameter, thresholds, label, build) => {
+    for (let k = 1; k <= seedsPerCase; k += 1) {
+      const seed = 1000 * (cases.length + 1) + k;
+      cases.push({ family, label, parameter, thresholds, seed, ...build(seed) });
+    }
+  };
+  for (const rate of [2, 4, 8, 12, 20]) {
+    add('pm25_rise', 'pm25', PM, `${rate} ug/m3/min`, (seed) => makeSeries({
+      seed, durationMin: 40, noise: 1.5, truth: ramp(8, 8 + (seed % 5), rate, 150) }));
+  }
+  for (const rate of [10, 20, 30, 50]) {
+    add('co2_rise', 'co2', CO2, `${rate} ppm/min`, (seed) => makeSeries({
+      seed, durationMin: 100, noise: 10, truth: ramp(600, 8 + (seed % 5), rate, 1800) }));
+  }
+  add('pm25_near_miss', 'pm25', PM, 'rise 3/min to a 30 plateau (action 35)', (seed) => makeSeries({
+    seed, durationMin: 40, noise: 1.5, truth: ramp(8, 8, 3, 30) }));
+  add('co2_near_miss', 'co2', CO2, 'rise 20/min to a 1300 plateau (action 1400)', (seed) => makeSeries({
+    seed, durationMin: 60, noise: 10, truth: ramp(600, 8, 20, 1300) }));
+  add('pm25_noisy_flat', 'pm25', PM, 'flat 15 +/- 6', (seed) => makeSeries({
+    seed, durationMin: 40, noise: 6, truth: () => 15 }));
+  add('pm25_outliers', 'pm25', PM, 'flat 12, three single 300 spikes', (seed) => makeSeries({
+    seed, durationMin: 40, noise: 1, truth: () => 12,
+    mutate: (i) => ([60, 120, 180].includes(i) ? { value: 300 } : null) }));
+  add('pm25_mist_flagged', 'pm25', PM, 'flat 10, flagged two-sample 250 mist bursts', (seed) => makeSeries({
+    seed, durationMin: 40, noise: 1, truth: () => 10,
+    mutate: (i, m) => (m >= 5 && i % 8 < 2 ? { value: 250, flag: 'mist' } : null) }));
+  return cases;
+}
+
+function summarizePolicy(scores) {
+  const leads = scores.map((s) => s.lead_ms).filter((x) => x !== null).sort((a, b) => a - b);
+  const activations = scores.reduce((n, s) => n + s.activations, 0);
+  const falseAlarms = scores.reduce((n, s) => n + s.false_alarms, 0);
+  const sec = (ms) => (ms === null || ms === undefined ? null : ms / 1000);
+  const mid = leads.length ? (leads.length % 2 ? leads[(leads.length - 1) / 2]
+    : (leads[leads.length / 2 - 1] + leads[leads.length / 2]) / 2) : null;
+  return {
+    runs: scores.length,
+    events: scores.reduce((n, s) => n + s.events, 0),
+    detected: scores.reduce((n, s) => n + s.detected, 0),
+    missed: scores.reduce((n, s) => n + s.missed, 0),
+    lead_s: {
+      n: leads.length, min: sec(leads[0]), median: sec(mid), max: sec(leads.at(-1)),
+      mean: leads.length ? sec(leads.reduce((a, b) => a + b, 0) / leads.length) : null,
+      before_crossing: leads.filter((x) => x > 0).length,
+    },
+    activations, false_alarms: falseAlarms,
+    false_alarm_rate: activations ? falseAlarms / activations : null,
+  };
+}
+
+function evaluateTpfSynthetic(options = {}) {
+  const o = { ...TPF_EVAL_DEFAULTS, seedsPerCase: 5, tpfConfig: {}, ...options };
+  const policies = {
+    tpf: (c) => tpfActivations(c.samples, c.parameter, c.thresholds, o.tpfConfig),
+    reactive: (c) => reactiveActivations(c.samples, c.thresholds.action, 1),
+    reactive_debounced: (c) => reactiveActivations(c.samples, c.thresholds.action, o.reactiveDebounce),
+  };
+  const scored = tpfSyntheticScenarios(o.seedsPerCase).map((c) => ({
+    family: c.family, label: c.label,
+    scores: Object.fromEntries(Object.entries(policies).map(([name, run]) => [
+      name, scoreActivations(run(c), c.truths, c.thresholds.action, o)])),
+  }));
+  const families = [...new Set(scored.map((s) => s.family))];
+  const block = (rows) => Object.fromEntries(Object.keys(policies).map((name) => [
+    name, summarizePolicy(rows.map((r) => r.scores[name]))]));
+  return {
+    synthetic_only: true,
+    note: 'SYNTHETIC scenarios only (backend/scripts/tpf-scenarios.js); thresholds are PLACEHOLDERS. '
+      + 'These numbers compare policies on invented data and are not evidence of real-world performance.',
+    definitions: {
+      lead_s: 'noise-free crossing time minus first activation within the detection window (positive = before)',
+      detection_window_s: [-o.detectBeforeMs / 1000, o.detectAfterMs / 1000],
+      false_alarm: `activation with no noise-free value >= action within ${o.confirmMs / 1000} s after it`,
+      reactive: 'activate on a single valid sample >= action',
+      reactive_debounced: `activate after ${o.reactiveDebounce} consecutive valid samples >= action`,
+      tpf: 'backend/tpf.js evaluated at every sample with the hysteresis helper (default config)',
+    },
+    seeds_per_case: o.seedsPerCase,
+    overall: block(scored),
+    by_family: Object.fromEntries(families.map((f) => [f, block(scored.filter((s) => s.family === f))])),
+    by_case: [...new Set(scored.map((s) => `${s.family}: ${s.label}`))].map((key) => ({
+      case: key, ...block(scored.filter((s) => `${s.family}: ${s.label}` === key)),
+    })),
+  };
+}
+
 // --- File input ---
 
 function parseCsv(text) {
@@ -185,6 +347,8 @@ function parseArgs(argv) {
     if (flag === '--input') args.input = argv[++i];
     else if (flag === '--history-limit') args.historyLimit = Number(argv[++i]);
     else if (flag === '--tolerance-ms') args.toleranceMs = Number(argv[++i]);
+    else if (flag === '--tpf-synthetic') args.tpfSynthetic = true;
+    else if (flag === '--seeds') args.seeds = Number(argv[++i]);
     else if (flag === '--help' || flag === '-h') args.help = true;
     else throw new Error(`unknown argument: ${flag}`);
   }
@@ -192,10 +356,17 @@ function parseArgs(argv) {
 }
 
 const USAGE = 'usage: node scripts/forecast-eval.js --input <series.csv|series.json> [--history-limit 60] [--tolerance-ms 60000]\n'
-  + 'CSV header must include t_epoch_ms,pm25,pm10,aqi (extra columns ignored; blank = missing).';
+  + 'CSV header must include t_epoch_ms,pm25,pm10,aqi (extra columns ignored; blank = missing).\n'
+  + '       node scripts/forecast-eval.js --tpf-synthetic [--seeds 5]   (Phase P1 TPF vs reactive, synthetic only)';
 
 function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
+  if (args.tpfSynthetic) {
+    const seeds = args.seeds === undefined ? 5 : args.seeds;
+    if (!Number.isInteger(seeds) || seeds < 1) throw new Error('--seeds must be a positive integer');
+    console.log(JSON.stringify(evaluateTpfSynthetic({ seedsPerCase: seeds }), null, 2));
+    return 0;
+  }
   if (args.help || !args.input) { console.log(USAGE); return args.help ? 0 : 2; }
   const report = evaluate(loadSeries(args.input), { historyLimit: args.historyLimit, toleranceMs: args.toleranceMs });
   console.log(JSON.stringify(report, null, 2));
@@ -210,4 +381,6 @@ if (require.main === module) {
 module.exports = {
   DEFAULTS, normalizeSeries, lowerBound, findTarget, persistence, movingAverage,
   buildForecastModel, defaultModels, errorMetrics, evaluate, parseCsv,
+  TPF_EVAL_DEFAULTS, tpfActivations, reactiveActivations, scoreActivations, tpfSyntheticScenarios,
+  summarizePolicy, evaluateTpfSynthetic, main,
 };
