@@ -19,7 +19,7 @@
 
 > "Here is the PURA AIR Android app connected to `TEST-001`. Because the legacy firmware only sends uptime rather than real clock time, the app tracks freshness using phone receipt time — showing `Online` and the exact age of the latest reading."
 >
-> "At the top we show the `Device AQI` card on the US-EPA instantaneous scale, followed by rounded live sensor readings — integer PM values, zero-decimal CO2 and humidity, and one-decimal temperature — with automatic warm-up zero suppression after a reboot."
+> "At the top we show the Indian AQI card: the CPCB breakpoints applied to live PM2.5 and PM10, with its category colour and dominant pollutant. It's an estimate — the official AQI uses 24-hour averages — and the app says so. Below it are rounded live sensor readings — integer PM values, zero-decimal CO2 and humidity, and one-decimal temperature — with automatic warm-up zero suppression after a reboot."
 >
 > "Notice the `Prediction` card right now: the unit is in `SMART` mode, and because the prediction service is currently stopped, it clearly tells the user: `SMART mode, prediction offline: fan not being controlled`."
 
@@ -32,7 +32,11 @@
 >
 > "Mist stays disabled in live mode (`mist_enabled: false`) as a safety guard, and our policy applies hysteresis — three consecutive triggers to turn the fan on, and a five-minute calm release hold to avoid short-cycling."
 >
-> "Before touching hardware, all 130 backend tests, 82 Flutter app tests, and 472 shared C++/JavaScript TPF parity evaluations pass."
+> "Before touching hardware, all 147 backend tests, 88 Flutter app tests, and 472 shared C++/JavaScript TPF parity evaluations pass."
+>
+> **[SHOW ON SCREEN]:** the History tab, range **6 h**: PM2.5 and PM10 with the 60 / 100 action lines and CO₂ for the 2 Dec runs.
+>
+> "Every minute the service runs, it stores a one-minute average of the clean samples in Firestore; mist-contaminated and reboot-warm-up readings are left out. These are our 2 December runs; the gaps are Wi-Fi outages at the unit's site."
 
 ---
 
@@ -41,7 +45,7 @@
 
 > "Now let's start the prediction service in `--live` mode. Every 5 seconds it evaluates the incoming stream, and every 25 seconds — or immediately on any change — it publishes a compact payload under 700 bytes to `devices/TEST-001/forecast`."
 >
-> "Look at the phone: within seconds, the Prediction card updates to `Fan controlled by prediction`, displaying per-parameter `CLEAR`, `APPROACHING`, or `EXCEEDED` chips, ETAs when approaching, the decision reason, and prototype AQI trend estimates."
+> "Look at the phone: within seconds, the Prediction card updates to `Fan controlled by prediction`, displaying per-parameter `CLEAR`, `APPROACHING`, or `EXCEEDED` chips, ETAs when approaching, and the decision reason."
 >
 > "In our 1.021-hour shadow run on `TEST-001`, we achieved 735 evaluations with zero stale periods and 100% SMART agreement. In our 1.117-hour live control run, once the unit was online, 519 out of 520 fresh evaluations agreed — and when the service switched the fan off, the unit's relay followed within 5 seconds."
 
@@ -52,6 +56,6 @@
 
 > "To stop safely on Windows, we create the `STOP-TEST-001` file. On the next tick, the service writes a fail-safe `fan: false, mist: false` payload, cleans up the stop file, and exits cleanly."
 >
-> "We are also transparent about current limitations: app mode taps aren't yet read by the flashed ESP1 stream, the firmware staleness patch isn't flashed yet, production RTDB rules still need device-identity hardening with dev1, and our live run also uncovered a reconnect warm-up echo after a stale window that we've documented for our next patch."
+> "We are also transparent about current limitations: app mode taps aren't yet read by the flashed ESP1 stream, the firmware staleness patch isn't flashed yet, production RTDB rules still need device-identity hardening with dev1, and our first live run uncovered a reconnect warm-up echo that switched the relay about 36 times in three minutes — that broke our own abort rule. It's fixed: the service now holds its own decision while warming up, and a regression test replays that exact recording."
 >
-> "Next steps are fixing that warm-up hold, flashing dev1's firmware updates, moving the service from the laptop to the cloud, and tuning thresholds on multi-day household data. Thank you."
+> "Next steps are flashing dev1's firmware updates, moving the service from the laptop to the cloud, and tuning thresholds on multi-day household data. Thank you."

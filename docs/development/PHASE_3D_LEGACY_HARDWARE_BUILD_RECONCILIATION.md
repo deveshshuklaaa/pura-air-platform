@@ -142,7 +142,8 @@ No Wi-Fi SSID or password macro exists in `config.h`.
   on. SMART = follow `/forecast` `fan`/`mist`, sent only on change. Mode entry resets
   "forecast known". Relay commands go out only on a mode or forecast change.
 - **`device_id.cpp`**: `getDeviceID()` returns `DEVICE_ID` (`TEST-001`).
-- **`aqi.cpp`**: US-EPA-style PM2.5/PM10 piecewise AQI. AQI = max of the two;
+- **`aqi.cpp`**: PM2.5/PM10 piecewise AQI (the flashed build reports `state.aqi_scale: "NAQI"`; an earlier
+  reading of it as US-EPA-style was wrong; the app and service ignore it). AQI = max of the two;
   `dominant_pollutant` is `pm25` or `pm10`.
 
 ### 3.3 ESP2 (`AirMonitor`) behaviour

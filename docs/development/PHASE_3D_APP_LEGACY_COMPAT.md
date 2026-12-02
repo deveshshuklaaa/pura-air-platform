@@ -113,8 +113,9 @@ history. Loading still shows the spinner. v2 behaviour is unchanged.
   rules, backend, firmware, telemetry contract, field semantics and PM labels. (The control panel
   *screen* is now gated for legacy devices: see §12.)
 - Legacy `aqi` stays **Unavailable**, exactly as before. The v2 mapping already ignored it
-  without `indicator_version`. Whether to show the firmware's local US-EPA-style AQI is an open
-  product decision.
+  without `indicator_version`. Whether to show the firmware's local AQI was an open
+  product decision. **Superseded (FINAL-2):** the firmware AQI is never shown; the card shows the Indian AQI
+  (CPCB breakpoints) estimated from live PM. The firmware labels its value `NAQI` (`state.aqi_scale`).
 - ~~Legacy `mode`/`fan`/`mist` mapping into the snapshot is the same expression as before.~~
   **Superseded by §12.** That mapping invented values (`AUTO` unless `MANUAL`, fan level 1 from an
   absent `fan_level`, `mist == true` only) and fed a control panel that writes a protocol the
@@ -425,8 +426,8 @@ Legacy devices only (`telemetry v2` mapping, dashboard and control panel remain 
 - **Display rounding and Device AQI (`lib/models/legacy_telemetry.dart`, `lib/widgets/aqi_indicator.dart`).**
   Legacy display formatting (`formatLegacyMeasurement`, display-only) rounds CO2 to 0 dp, humidity
   to 0 dp, temperature to 1 dp, and PM1/PM2.5/PM10 to integers. The legacy indicator card displays
-  `state.aqi` when it is an integer 0–500 (labelled `"Device AQI (US-EPA scale, instantaneous)"`),
-  else `"Unavailable"` (superseding the §7 `"Unavailable"` note for legacy `aqi`).
+  `state.aqi` when it is an integer 0–500, else `"Unavailable"`. **Superseded (FINAL-2):** the card is now
+  "Indian AQI (CPCB breakpoints, estimate)", computed from live PM2.5/PM10; `state.aqi` is ignored.
 - **Local notifications (`LegacyPredictionAlertTracker` + `NotificationService.showAlert` wired in `HomeShell`).**
   Emits Android local notifications when a parameter newly becomes `APPROACHING` or `EXCEEDED` and for
   `"ventilate"` (`CO2_VENTILATE`), de-duplicated per parameter/state for 15 min and suppressed when prediction is stale.

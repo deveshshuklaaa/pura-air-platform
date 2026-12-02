@@ -1,7 +1,8 @@
-# PURA AIR prediction service: runbook (P2b)
+# PURA AIR prediction service: runbook (P2c)
 
 `backend/prediction-service.js` runs on the laptop. It reads the live unit (`TEST-001`), decides
-fan/mist every 5 s, and publishes a small payload. It has two modes:
+fan/mist every 5 s, and publishes a small payload. It also writes one Firestore history doc per
+completed minute (§10). It has two modes:
 
 | Mode | Writes | Effect on the unit |
 | --- | --- | --- |
@@ -9,8 +10,10 @@ fan/mist every 5 s, and publishes a small payload. It has two modes:
 | `--live` | `devices/<id>/forecast` **and** `devices/<id>/forecast_shadow` | In **SMART** mode the flashed ESP1 switches the real fan/mist relays from `forecast/fan` and `forecast/mist` (contract §2, §5). ECO and POWER ignore it |
 
 **What the service never touches**:
-- it never writes `controls`, `sensors`, `state`, `status`, `device_access`, Firestore or the rules;
-- the write allow-list in the source (`WRITE_PATHS_BY_MODE`) throws for anything else.
+- it never writes `controls`, `sensors`, `state`, `status`, `device_access`, the rules, or any
+  Firestore doc other than `devices/<id>/history/<numeric id>`;
+- the write allow-lists in the source (`WRITE_PATHS_BY_MODE`, `history.js` `HISTORY_WRITE_PATH`)
+  throw for anything else.
 
 Admin credentials could technically write anywhere, so the guarantee is code-level: run only this
 reviewed file.
@@ -51,13 +54,17 @@ node prediction-service.js --device TEST-001 --shadow --i-approve-shadow-write
 ```
 
 - **Start line:** `prediction service starting mode=shadow device=TEST-001 profile=home
-  mist_enabled=false warm_start_events=N targets=forecast_shadow`.
+  mist_enabled=false warm_start_events=N targets=forecast_shadow history=on`.
 - **Status line every 30 s:** `status mode=shadow device=<state> last_counter=N fan=ON|OFF
-  mist=ON|OFF write=ok|pending|fail(code)`, where `<state>` is one of:
+  mist=ON|OFF write=ok|pending|fail(code) history=none|ok|pending(N)|off`, where `<state>` is one of:
   - `waiting`: attached, but no `sensors.counter` change seen yet. The first snapshot is only a
     baseline.
   - `fresh`: the counter changes.
   - `stale`: no change for more than 120 s. The fail-safe sets fan ON, mist OFF.
+- **Warm-up (`service warming up`):** until TPF has enough PM history the service holds **its own
+  last published fan** (none yet → OFF), never the fan the device reports. Minimum ON/OFF times apply
+  to every fan change except the stale fail-safe OFF → ON. (The 2 Dec live run used the older rule,
+  hold the device's fan, which echoed against SMART's ~5 s follow lag: ~36 relay switches in ~3 min.)
 - **What it never prints:** credentials, the database URL or payloads.
 
 Let it run for **at least 1 hour with the unit online**, ideally including some SMART-mode time and
@@ -82,6 +89,7 @@ The summary reports these fields (JSON):
 | --- | --- |
 | `covered_h` | Hours of evaluations. Gaps over 60 s are excluded and listed in `gap_list` |
 | `fan_switches_per_h`, `fan_on_pct`, `mist_on_pct` | How often and how long the service would run the fan and mist |
+| `max_fan_switches_any_10min` | Most fan switches inside any 10-minute window (the 2 Dec live log gives `37`) |
 | `reasons` | Histogram of the one-line reasons. Expected entries: `PM clear`, `fan on: pm25 EXCEEDED`, `fan on: release hold`, `service warming up`, `waiting for device update`, `device data stale`, `co2: ventilate` |
 | `stale_periods`, `stale_periods_after_first_update` | Runs of "device data stale" |
 | `smart_agreement` | While the device was in SMART: how often the service's fan matched the fan the device reported. A mismatch is expected when someone toggles the fan on the unit, or after a reboot |
@@ -90,7 +98,9 @@ The summary reports these fields (JSON):
 **Go-live acceptance.** Every item must hold:
 1. Shadow run of **≥ 1 hour** with the unit online (`acceptance.covered_at_least_1h`).
 2. **0 stale periods after the first device update** (`acceptance.no_stale_after_first_update`).
-3. **Fan switches ≤ 6 per hour** (`acceptance.fan_switches_ok`).
+3. **Fan switches ≤ 6 per hour** (`acceptance.fan_switches_ok`) **and ≤ 6 in any 10 minutes**
+   (`acceptance.fan_switches_10min_ok`). During a live run, more than 6 switches in 10 minutes is an
+   abort: stop the service (§5) and set the unit to ECO (§6).
 4. **The reasons make sense** to the owner for what happened in the room (manual check).
 5. The P3 gate in §7 is satisfied.
 
@@ -169,7 +179,7 @@ loses power or loses network without the final write, the unit in SMART keeps th
 | --- | --- |
 | `TEST-001-YYYY-MM-DD.jsonl` (UTC date) | Every received event `{received_at_ms, kind: "sensors"\|"state", sensors, state}`, as read. On start the last 30 min are reloaded |
 | `TEST-001-shadow-compare.jsonl` | One detailed line per evaluation (both modes): `t, mode, shadow_fan, shadow_mist, reason, device_mode, device_fan, device_mist, device_update_seen, pm25, co2, humidity, tpf{status, eta_s, confidence, current, samples_used}, alerts, reasons` |
-| `TEST-001-policy-state.json` | The policy's timers, reloaded on restart |
+| `TEST-001-policy-state.json` | The policy's timers and last published fan, reloaded on restart |
 
 These files contain raw sensor readings: keep them local, and don't commit or share them without
 the owner's OK.
@@ -182,10 +192,38 @@ below 700 bytes in the worst case (tested):
 ```
 { "fan": bool, "mist": bool, "aqi_10min": int|null, "aqi_30min": int|null, "calculated_at": <epoch ms>,
   "tpf": { "pm25": {"s": "...", "eta": <s>|null}, "pm10": {...}, "co2": {...} },
-  "alerts": [<=3 of "DEVICE_STALE", "PM_EXCEEDED", "CO2_VENTILATE"], "reason": "<one short string>", "v": "p2b-1" }
+  "alerts": [<=3 of "DEVICE_STALE", "PM_EXCEEDED", "CO2_VENTILATE"], "reason": "<one short string>", "v": "p2c-1" }
 ```
 
 - **`s`** is one of CLEAR, APPROACHING, EXCEEDED or NO_DATA.
 - **`eta`** is given only when `s` is APPROACHING.
 - **Null fields** are dropped by RTDB, so readers treat a missing `aqi_*` or `eta` as null.
 - **What the device reads:** ESP1 reads only `fan` and `mist` (contract §2).
+- **`aqi_10min` / `aqi_30min`** are trend estimates on the **Indian AQI (CPCB breakpoints)** of clean
+  PM samples (`cpcb-aqi.js`). The app does not display them.
+
+## 10. Firestore history
+
+- **Path:** `devices/<id>/history/<bucket_start_ms>`, one doc per completed UTC minute, written
+  5 s after the minute ends (Admin SDK). The id is the bucket start, so a re-write replaces the same
+  doc. Fields: averages of clean samples (`pm1`, `pm25`, `pm10`, `co2`, `temperature`, `humidity`),
+  `pm25_max`, `pm10_max`, `aqi_in` / `aqi_in_category` (CPCB), `fan_on_fraction`,
+  `mist_on_fraction`, `pm_excluded_fraction`, `samples`, `source: "prediction-service"`.
+- **History accrues only while this service runs** (it is the only writer for legacy units).
+- **Failures:** a failed write is retried on later ticks and logged once per failure as
+  `history_write_fail bucket=<id> code=<code>`; the status line shows `history=pending(N)`.
+  On stop the last partial minute is written.
+- **Backfill** from the local recordings (`backend\recordings\<id>-YYYY-MM-DD.jsonl`). Always dry-run
+  first; the write needs the owner's OK:
+
+```powershell
+node scripts\backfill-history.js --device TEST-001 --dry-run
+```
+
+```powershell
+node scripts\backfill-history.js --device TEST-001 --i-approve-history-write
+```
+
+  It prints `backfill done written=N failed=F`. On 2 Dec 2026 it wrote `109` docs (`0` failed).
+- **App reads** need the Firestore rules to allow the signed-in owner (see report §7.4: the deployed
+  rules differ from the repo's `firestore.rules`).

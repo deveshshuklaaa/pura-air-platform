@@ -1,7 +1,7 @@
 # PURA AIR — Developer & Operations Handoff
 
 **Branch:** `wip/phase-3a-3c`  
-**Code Base Commit:** `f387085` (followed by Phase F docs commit tagged `v1.0-demo`)
+**Code Base Commit:** `e6ee17b` (fan-oscillation fix, Indian AQI, Firestore history), docs tagged `v1.0.1-demo`
 
 ---
 
@@ -21,7 +21,7 @@ Never commit or print credential contents.
 
 | Item | Purpose | Location / Variable Name |
 | --- | --- | --- |
-| Firebase Admin SDK key | Backend RTDB read/write (`prediction-service.js`) | `backend/serviceAccountKey.json` (gitignored), or env vars `FIREBASE_SERVICE_ACCOUNT_PATH` / `FIREBASE_SERVICE_ACCOUNT_JSON` |
+| Firebase Admin SDK key | Backend RTDB read/write and Firestore history writes (`prediction-service.js`, `scripts/backfill-history.js`) | `backend/serviceAccountKey.json` (gitignored), or env vars `FIREBASE_SERVICE_ACCOUNT_PATH` / `FIREBASE_SERVICE_ACCOUNT_JSON` |
 | Firebase RTDB URL | Target RTDB instance for backend scripts | Env var `FIREBASE_DATABASE_URL` |
 | Android Firebase client config | Mobile app Firebase connection | `android/app/google-services.json` |
 | Flutter Firebase options | Generated Flutter client options | `lib/firebase_options.dart` |
@@ -33,12 +33,12 @@ Never commit or print credential contents.
 ### 3.1 Automated Tests & Static Checks
 
 ```powershell
-# Backend syntax check + 130 unit/integration tests
+# Backend syntax check (22 targets) + 147 unit/integration tests
 cd C:\dev\PuraAir\backend
 npm run check
 npm test
 
-# Flutter static analysis + 82 unit/widget tests
+# Flutter static analysis + 88 unit/widget tests
 cd C:\dev\PuraAir
 flutter analyze --no-pub
 flutter test --no-pub
@@ -69,22 +69,30 @@ node prediction-service.js --device TEST-001 --live --i-approve-shadow-write --i
 # Graceful stop on Windows (writes fan:false, mist:false, deletes stop file, exits 0)
 New-Item -ItemType File recordings\STOP-TEST-001
 
-# Summarize compare log
+# Summarize compare log (acceptance includes max_fan_switches_any_10min <= 6)
 node scripts\compare-summary.js recordings\TEST-001-shadow-compare.jsonl
+
+# Firestore history backfill from local recordings (dry run first; idempotent)
+node scripts\backfill-history.js --device TEST-001 --dry-run
+node scripts\backfill-history.js --device TEST-001 --i-approve-history-write
 ```
+
+If `flutter build apk` fails with `Unable to establish loopback connection`, set
+`$env:JAVA_TOOL_OPTIONS = "-Djdk.net.unixdomain.tmpdir=C:\dev\gradle-tmp"` (an existing folder) for that terminal.
 
 ---
 
 ## 4. Status Summary
 
 ### Done
-- `backend/ingest-clean.js`, `backend/tpf.js`, `backend/decision.js` (`p2b-1`), `backend/prediction-service.js`, `backend/scripts/compare-summary.js`, and Windows `STOP-<id>` shutdown support (`130/130` backend tests passing).
-- Flutter legacy compatibility (`lib/models/legacy_telemetry.dart`, `lib/screens/device_dashboard_screen.dart`, `lib/widgets/aqi_indicator.dart`, `lib/screens/home_shell.dart`): receipt-time freshness, warm-up zero handling + `> 2 min` stuck sensor warning, `Device AQI` card, `Prediction` card with 90 s freshness + SMART offline notice, display rounding, and 15-min de-duplicated local alerts (`82/82` Flutter tests passing).
+- `backend/ingest-clean.js`, `backend/tpf.js`, `backend/decision.js` (`p2c-1`: warm-up echo fixed, regression test from the 2 Dec log), `backend/prediction-service.js` (+ 1-minute Firestore history), `backend/history.js`, `backend/cpcb-aqi.js`, `backend/scripts/compare-summary.js` (+ `max_fan_switches_any_10min`), `backend/scripts/backfill-history.js`, and Windows `STOP-<id>` shutdown support (`147/147` backend tests passing).
+- Flutter legacy compatibility (`lib/models/legacy_telemetry.dart`, `lib/screens/device_dashboard_screen.dart`, `lib/widgets/aqi_indicator.dart`, `lib/screens/home_shell.dart`): receipt-time freshness, warm-up zero handling + `> 2 min` stuck sensor warning, Indian AQI card (CPCB breakpoints, live estimate; firmware AQI not shown), `Prediction` card with 90 s freshness + SMART offline notice (aqi_10min/30min hidden), History charts (PM2.5/PM10 with action lines, CO₂; 1 h / 6 h / 24 h), display rounding, and 15-min de-duplicated local alerts using CPCB category names (`88/88` Flutter tests passing).
+- 2 Dec history backfilled: `109` docs in `devices/TEST-001/history` (owner-approved); owner confirmed the AQI card and History charts on the phone.
 - 60-min shadow run (`1.021 h`, `735` evaluations, `100%` SMART agreement, `0` stale periods) and live control run (`1.117 h`, `804` evaluations; `519/520` = `99.8%` fresh SMART agreement, `5.01 s` relay follow verified on `TEST-001` and phone app).
 
 ### Remaining
-- Fix `decision.js` `service warming up` echo when `forecast/fan != device_fan` after a stale fail-safe window.
-- Firmware (`dev1`): flash `calculated_at` staleness check (contract §7), wire `controls/mode` stream so phone mode taps switch the unit, assign fixed device identity, and integrate edge mist/PM scheduling.
+- Review the deployed Firestore rules (they differ from repo `firestore.rules`; see report §7.4) and deploy one reviewed set.
+- Firmware (`dev1`, handed over): flash `calculated_at` staleness check (contract §7, **not flashed**), wire `controls/mode` stream so phone mode taps switch the unit, assign fixed device identity, and integrate edge mist/PM scheduling.
 - Tighten production RTDB security rules jointly with fixed device identity.
 - Host `prediction-service.js` on a cloud/always-on runtime and tune `PLACEHOLDER` timings using polluted/high-CO2 real recordings.
 
@@ -94,6 +102,7 @@ node scripts\compare-summary.js recordings\TEST-001-shadow-compare.jsonl
 
 1. **No ESP1 Staleness Patch:** If the live service crashes without sending its shutdown write, a unit in `SMART` holds its last `forecast` booleans indefinitely (`mist_enabled` is `false`, so worst case is a stuck fan ON/OFF until manual button switch to `ECO`).
 2. **Open RTDB Production Rules:** Any signed-in user (including anonymous auth) can write `controls`, `sensors`, and `state` and grant themselves `device_access`; app owner checks are UI-side only.
-3. **App Mode Commands Ignored by Flashed ESP1:** Phone mode buttons update RTDB `controls`, but the flashed firmware does not act on the stream; mode changes require physical ESP2 buttons.
-4. **Warm-Up Ping-Pong After Stale Window:** Observed `36` fan switches in `3 min` upon reconnect after a stale period (`device data stale` set `forecast/fan=true`, then `service warming up` echoed lagged `device_fan`).
-5. **Unvalidated Timing Constants & Disabled Mist:** Timing thresholds are placeholders and misting (`mist_enabled=false`) has not been physically tested in live mode.
+3. **App Mode Commands Ignored by Flashed ESP1:** Phone mode buttons update RTDB `controls`, but the flashed firmware does not act on the stream; mode changes require physical ESP2 buttons. Fix handed to dev1.
+4. **History Only While the Service Runs:** the laptop-hosted service is the only history writer; gaps mean it was not running (or the unit was offline: the 2 Dec drop-outs were Wi-Fi outages at the unit's site).
+5. **Fixed: Warm-Up Echo (2 Dec):** ~36 real relay switches in ~3 min on reconnect, breaching that run's abort rule (> 6 per 10 min). Fixed in `p2c-1`; regression test replays the recorded window.
+6. **Unvalidated Timing Constants & Disabled Mist:** Timing thresholds are placeholders and misting (`mist_enabled=false`) has not been physically tested in live mode.

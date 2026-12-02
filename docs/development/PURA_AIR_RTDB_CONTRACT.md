@@ -25,7 +25,8 @@ Sensors are sampled every 1 s and uploaded every 5 s (latest value only).
 ### `state` (every 5 s)
 | Field | Type | Meaning |
 |---|---|---|
-| `aqi` | int | US-EPA-style breakpoints, `max(AQI_PM2.5, AQI_PM10)` from instantaneous values (not 24 h averages) |
+| `aqi` | int | Device-computed index from instantaneous PM. **Ignored by the app and the prediction service**, which compute the Indian AQI (CPCB breakpoints) from `pm25`/`pm10` themselves |
+| `aqi_scale` | string | `"NAQI"` in every recorded state event (2 Dec 2026). Earlier versions of this document called the scale US-EPA; that was wrong |
 | `dominant_pollutant` | string | `"pm25"` or `"pm10"` |
 | `co2`, `temperature`, `humidity`, `pm1`, `pm25`, `pm10` | as above | Copy of the latest readings |
 | `fan`, `mist` | bool | ESP1's **belief** about the relays: last command sent to ESP2, or the last manual toggle ESP2 reported. Not an electrical confirmation |
@@ -75,7 +76,8 @@ Modes in the patent text but **not** in firmware: Balanced, Idle. The ESP2 scree
 5. **Mist contaminates PM.** PM readings while `state.mist == true`, and for a settle period afterwards (length not yet
    measured, placeholder 120 s), must be excluded from PM analysis.
 6. `mq135_raw` is uncalibrated: use it only relative to its own baseline.
-7. AQI is device-computed on US-EPA breakpoints from instantaneous values. Label it as such; it is not CPCB AQI.
+7. Do not use `state.aqi`. The product shows the Indian AQI (CPCB breakpoints) computed from PM2.5/PM10 as a live
+   estimate (`backend/cpcb-aqi.js`, `lib/utils/cpcb_aqi.dart`).
 
 ## 5. Constraints on the prediction service (owner of `forecast`)
 - Write `forecast` as one object: `{ fan: bool, mist: bool, aqi_10min, aqi_30min, calculated_at: <epoch ms>, ... }`.
