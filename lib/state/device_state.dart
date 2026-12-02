@@ -2,10 +2,12 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/device.dart';
+import '../models/legacy_telemetry.dart';
 import '../models/telemetry_reading.dart';
 import '../repositories/device_repository.dart';
 import '../repositories/firestore_device_repository.dart';
 import '../repositories/unavailable_device_repository.dart';
+import '../services/notification_service.dart';
 
 final useFirebaseProvider = Provider<bool>((ref) {
   return Firebase.apps.isNotEmpty;
@@ -50,4 +52,8 @@ final selectedDeviceHistoryProvider =
     return Stream.value(<TelemetryReading>[]);
   }
   return repo.watchHistory(device.deviceId);
+});
+
+final legacyAlertSenderProvider = Provider<LegacyAlertSender>((ref) {
+  return NotificationService.showAlert;
 });

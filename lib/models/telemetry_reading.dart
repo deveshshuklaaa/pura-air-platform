@@ -148,14 +148,25 @@ Device _mapLegacyDevice(
   final changedAt =
       freshness == LegacyFreshness.checking ? null : tracker?.lastChangeAt;
   final trend = legacyForecast(forecast, now);
+  final prediction = parseLegacyPrediction(forecast);
+  final predictionFresh = prediction?.isFreshAt(now) ?? false;
+  final predictionOfflineMinutes =
+      prediction != null && !predictionFresh ? prediction.offlineMinutesAt(now) : null;
 
   // Contract §4.3: zeros right after a reboot are warm-up placeholders, not
   // readings. PM == 0 within 40 s of the observed reset; SCD 0.0 until the
-  // field's first non-zero value after it.
+  // field's first non-zero value after it. Any field stuck > 2 min after reset
+  // reports "No reading, check sensor".
+  final stuck = tracker?.warmupStuck(now) ?? false;
   final warming = <String>{};
+  final checkSensor = <String>{};
   double? reading(String key, double? value, bool warmingUp) {
     if (value == 0 && warmingUp) {
-      warming.add(key);
+      if (stuck) {
+        checkSensor.add(key);
+      } else {
+        warming.add(key);
+      }
       return null;
     }
     return value;
@@ -204,6 +215,10 @@ Device _mapLegacyDevice(
           humidity: humidity,
           temperature: temperature,
           legacyWarmingUp: warming,
+          legacyCheckSensor: checkSensor,
+          legacyPrediction: prediction,
+          predictionFresh: predictionFresh,
+          predictionOfflineMinutes: predictionOfflineMinutes,
           forecast10: trend?.aqi10,
           forecast30: trend?.aqi30,
           forecastAt: trend?.calculatedAt,

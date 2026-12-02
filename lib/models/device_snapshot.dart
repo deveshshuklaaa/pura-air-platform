@@ -35,6 +35,19 @@ class DeviceSnapshot {
   /// (contract §4.3). Their numeric field is null and the UI shows
   /// "Warming up". Keys: pm1, pm25, pm10, co2, temperature, humidity.
   final Set<String> legacyWarmingUp;
+
+  /// Legacy only: fields stuck in warm-up > 2 min after reset; UI shows
+  /// "No reading, check sensor".
+  final Set<String> legacyCheckSensor;
+
+  /// Legacy only: parsed `devices/<id>/forecast` prediction payload (P3-app).
+  final LegacyPrediction? legacyPrediction;
+
+  /// Legacy only: whether `legacyPrediction.calculatedAt` is within 90 s of
+  /// phone time, and offline age in minutes when stale.
+  final bool predictionFresh;
+  final int? predictionOfflineMinutes;
+
   const DeviceSnapshot(
       {required this.co2,
       required this.pm25Avg,
@@ -66,7 +79,11 @@ class DeviceSnapshot {
       this.legacyMode,
       this.legacyFan,
       this.legacyMist,
-      this.legacyWarmingUp = const {}});
+      this.legacyWarmingUp = const {},
+      this.legacyCheckSensor = const {},
+      this.legacyPrediction,
+      this.predictionFresh = false,
+      this.predictionOfflineMinutes});
 
   DeviceSnapshot copyWith(
           {double? co2,
@@ -112,5 +129,9 @@ class DeviceSnapshot {
           legacyMode: legacyMode,
           legacyFan: legacyFan,
           legacyMist: legacyMist,
-          legacyWarmingUp: legacyWarmingUp);
+          legacyWarmingUp: legacyWarmingUp,
+          legacyCheckSensor: legacyCheckSensor,
+          legacyPrediction: legacyPrediction,
+          predictionFresh: predictionFresh,
+          predictionOfflineMinutes: predictionOfflineMinutes);
 }

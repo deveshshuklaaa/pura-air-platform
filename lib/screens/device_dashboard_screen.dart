@@ -131,11 +131,14 @@ class _LegacyDashboard extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = snapshot;
     final age = s.appReceivedAge;
-    // Post-reboot zeros (contract §4.3) are shown as warm-up, not as values.
+    // Post-reboot zeros (contract §4.3) are shown as warm-up, not as values;
+    // any field stuck in warm-up > 2 min after reset shows sensor check text.
     String legacyValue(String key, num? value, String unit) =>
-        s.legacyWarmingUp.contains(key)
-            ? legacyWarmingUpLabel
-            : measurementLabel(value, unit);
+        s.legacyCheckSensor.contains(key)
+            ? legacyCheckSensorLabel
+            : (s.legacyWarmingUp.contains(key)
+                ? legacyWarmingUpLabel
+                : measurementLabel(value, unit));
     return ListView(padding: const EdgeInsets.all(16), children: [
       const Text(
           'Legacy firmware — the device sends no clock time; '
@@ -185,7 +188,9 @@ class _LegacyDashboard extends StatelessWidget {
           snapshot: s,
           padded: false,
           note: "Change the mode on the Control tab or with the unit's buttons."),
-      if (s.forecast10 != null || s.forecast30 != null) ...[
+      if (s.legacyPrediction != null)
+        _LegacyPredictionCard(snapshot: s, prediction: s.legacyPrediction!)
+      else if (s.forecast10 != null || s.forecast30 != null) ...[
         const SectionHeader(title: 'Prototype trend estimate'),
         if (s.forecast10 != null)
           Text('10-minute prototype trend estimate: ${s.forecast10}',
@@ -216,5 +221,124 @@ class _LegacyDashboard extends StatelessWidget {
           error: (_, __) => const Text(legacyNoHistoryMessage,
               key: Key('legacy-no-history'))),
     ]);
+  }
+}
+
+class _LegacyPredictionCard extends StatelessWidget {
+  final DeviceSnapshot snapshot;
+  final LegacyPrediction prediction;
+
+  const _LegacyPredictionCard(
+      {required this.snapshot, required this.prediction});
+
+  static String _paramLabel(String param) => switch (param) {
+        'pm25' => 'PM2.5',
+        'pm10' => 'PM10',
+        'co2' => 'CO₂',
+        _ => param.toUpperCase(),
+      };
+
+  static Color _statusColor(String status) => switch (status) {
+        'EXCEEDED' => Colors.redAccent,
+        'APPROACHING' => Colors.amberAccent,
+        'CLEAR' => Colors.greenAccent,
+        _ => Colors.grey,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final modeLabel = snapshot.legacyMode ?? 'Unknown';
+    final modeNote = modeLabel == 'SMART'
+        ? 'Fan controlled by prediction'
+        : 'Prediction advisory only (mode: $modeLabel)';
+    final offlineMins = snapshot.predictionOfflineMinutes;
+
+    return Card(
+      key: const Key('legacy-prediction-card'),
+      margin: const EdgeInsets.only(top: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Prediction', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 6),
+            if (!snapshot.predictionFresh && offlineMins != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  'Prediction offline (last update ${offlineMins}m ago)',
+                  key: const Key('prediction-offline'),
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
+              ),
+            Text(modeNote, key: const Key('prediction-mode-note')),
+            if (prediction.tpf.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              for (final param in legacyTpfParameters)
+                if (prediction.tpf[param] != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 56,
+                          child: Text(_paramLabel(param),
+                              style: theme.textTheme.bodyMedium),
+                        ),
+                        Chip(
+                          key: Key('tpf-chip-$param'),
+                          label: Text(prediction.tpf[param]!.status),
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor:
+                              _statusColor(prediction.tpf[param]!.status)
+                                  .withValues(alpha: 0.15),
+                          side: BorderSide(
+                              color:
+                                  _statusColor(prediction.tpf[param]!.status)),
+                        ),
+                        const SizedBox(width: 8),
+                        if (prediction.tpf[param]!.status == 'APPROACHING' &&
+                            prediction.tpf[param]!.etaMinutes != null)
+                          Expanded(
+                            child: Text(
+                              'reaches limit in '
+                              '~${prediction.tpf[param]!.etaMinutes} min',
+                              key: Key('tpf-detail-$param'),
+                            ),
+                          )
+                        else if (prediction.tpf[param]!.status == 'EXCEEDED')
+                          Expanded(
+                            child: Text(
+                              'Above limit',
+                              key: Key('tpf-detail-$param'),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+            ],
+            if (prediction.reason != null) ...[
+              const SizedBox(height: 8),
+              Text(prediction.reason!, key: const Key('prediction-reason')),
+            ],
+            if (snapshot.forecast10 != null || snapshot.forecast30 != null) ...[
+              const SizedBox(height: 10),
+              const Text('Prototype trend estimate'),
+              if (snapshot.forecast10 != null)
+                Text('10-minute prototype trend estimate: ${snapshot.forecast10}',
+                    key: const Key('forecast-10')),
+              if (snapshot.forecast30 != null)
+                Text('30-minute prototype trend estimate: ${snapshot.forecast30}',
+                    key: const Key('forecast-30')),
+              if (snapshot.forecastAt != null)
+                Text('Estimate calculated: '
+                    '${snapshot.forecastAt!.toLocal().toIso8601String()}'),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }

@@ -388,3 +388,55 @@ test('status and log lines carry state words only (no payload, no URLs, no crede
   assert.match(h.service.statusLine(), /^status mode=shadow device=fresh last_counter=101 fan=OFF mist=OFF write=ok$/);
   for (const l of h.logs) assert.doesNotMatch(l, /https?:|firebaseio|private_key|\{/);
 });
+
+test('stop file: polls STOP-<id>, runs shutdown write to active paths, deletes stop file, triggers onStop', async () => {
+  for (const mode of ['shadow', 'live']) {
+    const rtdb = fakeRtdb();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pura-stop-'));
+    const clock = { t: T0 };
+    const logs = [];
+    let stopCalled = 0;
+    const service = svc.createService({
+      deviceId: DEVICE,
+      rtdb,
+      mode,
+      now: () => clock.t,
+      recordingsDir: dir,
+      profilesDoc,
+      log: (l) => logs.push(l),
+      onStop: () => { stopCalled += 1; },
+    });
+    service.start({ timers: false });
+    const stopFile = path.join(dir, `STOP-${DEVICE}`);
+    fs.writeFileSync(stopFile, '');
+    await service.tick();
+    assert.equal(stopCalled, 1);
+
+    // Without onStop (direct tick shutdown), stop() runs, writes final payload to all active paths, and deletes STOP-<id>.
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'pura-stop-direct-'));
+    const rtdb2 = fakeRtdb();
+    const logs2 = [];
+    const service2 = svc.createService({
+      deviceId: DEVICE,
+      rtdb: rtdb2,
+      mode,
+      now: () => clock.t,
+      recordingsDir: dir2,
+      profilesDoc,
+      log: (l) => logs2.push(l),
+    });
+    service2.start({ timers: false });
+    const stopFile2 = path.join(dir2, `STOP-${DEVICE}`);
+    fs.writeFileSync(stopFile2, '');
+    clock.t = T0 + 15 * S;
+    await service2.tick();
+    assert.equal(fs.existsSync(stopFile2), false);
+    assert.equal(rtdb2.listeners.size, 0);
+    const expectedPaths = mode === 'live' ? [LIVE, SHADOW] : [SHADOW];
+    assert.deepEqual(rtdb2.writes.map((w) => w.path), expectedPaths);
+    for (const w of rtdb2.writes) {
+      assert.deepEqual(w.value, { fan: false, mist: false, calculated_at: T0 + 15 * S, alerts: [], reason: 'service stopping', v: POLICY_VERSION });
+    }
+    assert.match(logs2.at(-1), new RegExp(`prediction service stopped mode=${mode} write=ok`));
+  }
+});

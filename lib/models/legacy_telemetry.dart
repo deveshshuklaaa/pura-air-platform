@@ -154,6 +154,13 @@ class LegacyFreshnessTracker {
   bool scdWarmingUp(String field) =>
       _resetAt != null && !_nonZeroSinceReset.contains(field);
 
+  /// True when a field still in warm-up has been stuck longer than 2 min
+  /// after the last observed reset.
+  bool warmupStuck(DateTime now) {
+    final reset = _resetAt;
+    return reset != null && now.difference(reset) > legacyWarmupStuckThreshold;
+  }
+
   LegacyFreshness status(DateTime now) {
     if (!proven) {
       final first = _firstObservedAt;
@@ -260,3 +267,249 @@ const legacyScdFields = ['co2', 'temperature', 'humidity'];
 
 /// Label used instead of a value while a field is warming up.
 const legacyWarmingUpLabel = 'Warming up';
+
+/// Maximum time after a reset a field may remain "Warming up" before
+/// reporting a sensor check message.
+const legacyWarmupStuckThreshold = Duration(minutes: 2);
+
+/// Label shown when a field remains stuck in warm-up > 2 min after reset.
+const legacyCheckSensorLabel = 'No reading, check sensor';
+
+// --- P3-app: compact prediction payload (prediction-service.js) ---
+
+/// Forecast `calculated_at` must be within 90 s of phone time to be fresh.
+const legacyPredictionMaxAge = Duration(seconds: 90);
+
+/// Local notification de-duplication window per parameter/state.
+const legacyAlertDedupWindow = Duration(minutes: 15);
+
+const legacyTpfParameters = ['pm25', 'pm10', 'co2'];
+const legacyTpfStatuses = {'CLEAR', 'APPROACHING', 'EXCEEDED', 'NO_DATA'};
+
+class LegacyTpfParam {
+  final String status;
+  final int? etaSeconds;
+
+  const LegacyTpfParam({required this.status, this.etaSeconds});
+
+  /// Rounded minutes >= 1 when APPROACHING with a finite ETA; null otherwise.
+  int? get etaMinutes {
+    if (status != 'APPROACHING' || etaSeconds == null) return null;
+    final mins = (etaSeconds! / 60).round();
+    return mins < 1 ? 1 : mins;
+  }
+}
+
+class LegacyPrediction {
+  final bool? fan;
+  final bool? mist;
+  final int? aqi10;
+  final int? aqi30;
+  final DateTime calculatedAt;
+  final Map<String, LegacyTpfParam> tpf;
+  final List<String> alerts;
+  final String? reason;
+  final String? version;
+
+  const LegacyPrediction({
+    this.fan,
+    this.mist,
+    this.aqi10,
+    this.aqi30,
+    required this.calculatedAt,
+    this.tpf = const {},
+    this.alerts = const [],
+    this.reason,
+    this.version,
+  });
+
+  bool isFreshAt(DateTime now) =>
+      now.difference(calculatedAt).abs() <= legacyPredictionMaxAge;
+
+  int offlineMinutesAt(DateTime now) {
+    final diff = now.difference(calculatedAt);
+    if (diff.isNegative) return 0;
+    return diff.inMinutes < 1 ? 1 : diff.inMinutes;
+  }
+}
+
+DateTime? _parseEpochMs(dynamic at) {
+  if (at is! num ||
+      !at.isFinite ||
+      at % 1 != 0 ||
+      at < legacyForecastEpochFloor.millisecondsSinceEpoch ||
+      at > 8640000000000000) {
+    return null;
+  }
+  return DateTime.fromMillisecondsSinceEpoch(at.toInt());
+}
+
+int? _nonNegInt(dynamic value) =>
+    value is num && value.isFinite && value >= 0 ? value.round() : null;
+
+List<String> _parseStringList(dynamic raw) {
+  Iterable<dynamic> items;
+  if (raw is List) {
+    items = raw;
+  } else if (raw is Map) {
+    items = raw.values;
+  } else {
+    return const [];
+  }
+  return items
+      .whereType<String>()
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+}
+
+/// Defensively parses `devices/<id>/forecast` written by the prediction
+/// service: missing or malformed fields are hidden (null / omitted), never
+/// defaulted to zero. Returns null if `calculated_at` is missing/invalid or
+/// if no prediction fields are present.
+LegacyPrediction? parseLegacyPrediction(Map<String, dynamic>? forecast) {
+  if (forecast == null || forecast.isEmpty) return null;
+  final calculatedAt = _parseEpochMs(forecast['calculated_at']);
+  if (calculatedAt == null) return null;
+
+  final fan = forecast['fan'] is bool ? forecast['fan'] as bool : null;
+  final mist = forecast['mist'] is bool ? forecast['mist'] as bool : null;
+  final aqi10 = _legacyForecastValue(forecast['aqi_10min']);
+  final aqi30 = _legacyForecastValue(forecast['aqi_30min']);
+
+  final tpf = <String, LegacyTpfParam>{};
+  final rawTpf = forecast['tpf'];
+  if (rawTpf is Map) {
+    for (final param in legacyTpfParameters) {
+      final entry = rawTpf[param];
+      if (entry is Map) {
+        final s = entry['s'];
+        if (s is String && legacyTpfStatuses.contains(s)) {
+          final eta = s == 'APPROACHING' ? _nonNegInt(entry['eta']) : null;
+          tpf[param] = LegacyTpfParam(status: s, etaSeconds: eta);
+        }
+      }
+    }
+  }
+
+  final alerts = _parseStringList(forecast['alerts']);
+  final rawReason = forecast['reason'];
+  final reason = rawReason is String && rawReason.trim().isNotEmpty
+      ? rawReason.trim()
+      : null;
+  final rawVersion = forecast['v'];
+  final version = rawVersion is String && rawVersion.trim().isNotEmpty
+      ? rawVersion.trim()
+      : null;
+
+  if (tpf.isEmpty &&
+      aqi10 == null &&
+      aqi30 == null &&
+      alerts.isEmpty &&
+      reason == null &&
+      version == null) {
+    return null;
+  }
+
+  return LegacyPrediction(
+    fan: fan,
+    mist: mist,
+    aqi10: aqi10,
+    aqi30: aqi30,
+    calculatedAt: calculatedAt,
+    tpf: Map.unmodifiable(tpf),
+    alerts: List.unmodifiable(alerts),
+    reason: reason,
+    version: version,
+  );
+}
+
+typedef LegacyAlertSender = Future<void> Function({
+  required int id,
+  required String title,
+  required String body,
+});
+
+/// Emits local notifications when a parameter newly becomes APPROACHING or
+/// EXCEEDED, and when a ventilate alert newly arrives, de-duplicated per
+/// parameter/state for 15 minutes.
+class LegacyPredictionAlertTracker {
+  final LegacyAlertSender send;
+  final Duration dedupWindow;
+
+  final Map<String, String> _lastParamStatus = {};
+  final Map<String, bool> _lastVentilate = {};
+  final Map<String, DateTime> _lastSentAt = {};
+
+  LegacyPredictionAlertTracker({
+    required this.send,
+    this.dedupWindow = legacyAlertDedupWindow,
+  });
+
+  static String _paramLabel(String param) => switch (param) {
+        'pm25' => 'PM2.5',
+        'pm10' => 'PM10',
+        'co2' => 'CO₂',
+        _ => param.toUpperCase(),
+      };
+
+  static int _notificationId(String key) => key.hashCode & 0x7fffffff;
+
+  bool _canSend(String dedupKey, DateTime now) {
+    final prev = _lastSentAt[dedupKey];
+    return prev == null || now.difference(prev) >= dedupWindow;
+  }
+
+  Future<void> process({
+    required String deviceId,
+    required String deviceName,
+    required LegacyPrediction? prediction,
+    required DateTime now,
+  }) async {
+    if (prediction == null || !prediction.isFreshAt(now)) return;
+
+    for (final param in legacyTpfParameters) {
+      final entry = prediction.tpf[param];
+      if (entry == null) continue;
+      final stateKey = '$deviceId:$param';
+      final prevStatus = _lastParamStatus[stateKey];
+      _lastParamStatus[stateKey] = entry.status;
+
+      if ((entry.status == 'APPROACHING' || entry.status == 'EXCEEDED') &&
+          prevStatus != entry.status) {
+        final dedupKey = '$deviceId:$param:${entry.status}';
+        if (_canSend(dedupKey, now)) {
+          _lastSentAt[dedupKey] = now;
+          final label = _paramLabel(param);
+          final mins = entry.etaMinutes;
+          final body = entry.status == 'EXCEEDED'
+              ? '$label: Above limit'
+              : (mins != null
+                  ? '$label reaches limit in ~$mins min'
+                  : '$label approaching limit');
+          await send(
+            id: _notificationId(dedupKey),
+            title: '$deviceName — $label ${entry.status.toLowerCase()}',
+            body: body,
+          );
+        }
+      }
+    }
+
+    final hasVentilate = prediction.alerts
+        .any((code) => code.toLowerCase().contains('ventilate'));
+    final prevVentilate = _lastVentilate[deviceId] ?? false;
+    _lastVentilate[deviceId] = hasVentilate;
+    if (hasVentilate && !prevVentilate) {
+      final dedupKey = '$deviceId:ventilate';
+      if (_canSend(dedupKey, now)) {
+        _lastSentAt[dedupKey] = now;
+        await send(
+          id: _notificationId(dedupKey),
+          title: '$deviceName — Ventilate room',
+          body: 'CO₂ alert: ventilate the room.',
+        );
+      }
+    }
+  }
+}

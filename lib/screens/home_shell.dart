@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
 import '../models/device.dart';
+import '../models/legacy_telemetry.dart';
 import '../state/device_state.dart';
 import '../state/profile_state.dart';
 import '../state/theme_state.dart';
@@ -25,10 +28,14 @@ class HomeShell extends ConsumerStatefulWidget {
 class _HomeShellState extends ConsumerState<HomeShell> {
   late final ProviderSubscription<AsyncValue<List<Device>>> _deviceListener;
   late final ProviderSubscription<AsyncValue<User?>> _authListener;
+  late final LegacyPredictionAlertTracker _alertTracker;
 
   @override
   void initState() {
     super.initState();
+    _alertTracker = LegacyPredictionAlertTracker(
+      send: ref.read(legacyAlertSenderProvider),
+    );
     _authListener = ref.listenManual(authStateProvider, (previous, next) {
       next.whenData((user) {
         ref.invalidate(devicesStreamProvider);
@@ -44,6 +51,16 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
     _deviceListener = ref.listenManual(devicesStreamProvider, (previous, next) {
       next.whenData((devices) {
+        for (final d in devices) {
+          if (d.snapshot.isLegacy && d.snapshot.legacyPrediction != null) {
+            unawaited(_alertTracker.process(
+              deviceId: d.deviceId,
+              deviceName: d.name,
+              prediction: d.snapshot.legacyPrediction,
+              now: DateTime.now(),
+            ));
+          }
+        }
         if (devices.isEmpty) return;
         final selected = ref.read(selectedDeviceIdProvider);
         if (selected == null) {

@@ -120,12 +120,19 @@ node prediction-service.js --device TEST-001 --live --i-approve-shadow-write --i
 
 ## 5. Stop
 
-Press **Ctrl+C** in the service window. The service then:
+Press **Ctrl+C** in the service window, or (when running in the background on Windows where Ctrl+C cannot be delivered) create the stop file `backend\recordings\STOP-<id>`:
+
+```powershell
+New-Item -ItemType File backend\recordings\STOP-TEST-001
+```
+
+On the next 5 s tick, the service detects the stop file (or handles Ctrl+C) and:
 - removes its listeners;
 - writes `{fan:false, mist:false, reason:"service stopping"}` to **every active path** (`forecast`
   and `forecast_shadow` in live mode);
 - saves its policy state;
-- prints `prediction service stopped mode=<mode> write=ok`.
+- deletes the stop file (if present);
+- prints `prediction service stopped mode=<mode> write=ok` and exits 0.
 
 If the network hangs it exits by itself after 10 s.
 

@@ -405,3 +405,26 @@ New: `lib/repositories/legacy_mode_writer.dart`, `lib/widgets/legacy_mode_contro
 - **SCD warm-up indicator.** An SCD field that never reports non-zero after a reset stays "Warming
   up" indefinitely, which would hide a dead sensor. The 40 s PM window is from the contract; the
   real PMS warm-up was not measured.
+
+## 14. P3-app: prediction card, local alerts and stuck warm-up check (2 Dec 2026)
+
+Legacy devices only (`telemetry v2` mapping, dashboard and control panel remain unchanged).
+
+- **Prediction parsing (`parseLegacyPrediction` in `lib/models/legacy_telemetry.dart`).**
+  Defensively parses `devices/<id>/forecast` (`{fan, mist, aqi_10min, aqi_30min, calculated_at, tpf, alerts, reason, v}`).
+  Missing or malformed fields are hidden (`null` / omitted), never zero.
+- **90 s freshness.** `isFreshAt(now)` requires `calculated_at` within 90 s of phone time; otherwise
+  the dashboard card shows `"Prediction offline (last update Xm ago)"`.
+- **Dashboard `"Prediction"` card (`_LegacyPredictionCard` in `lib/screens/device_dashboard_screen.dart`).**
+  Shows per-parameter status chips (`CLEAR`, `APPROACHING`, `EXCEEDED`, `NO_DATA`), `"reaches limit in ~N min"`
+  when `APPROACHING`, `"Above limit"` when `EXCEEDED`, the `reason`, `"Prototype trend estimate"` for
+  `aqi_10min`/`aqi_30min`, and `"Fan controlled by prediction"` when `mode == SMART` or
+  `"Prediction advisory only (mode: X)"` otherwise.
+- **Local notifications (`LegacyPredictionAlertTracker` + `NotificationService.showAlert` wired in `HomeShell`).**
+  Emits Android local notifications when a parameter newly becomes `APPROACHING` or `EXCEEDED` and for
+  `"ventilate"` (`CO2_VENTILATE`), de-duplicated per parameter/state for 15 min and suppressed when prediction is stale.
+- **Stuck warm-up check.** Any field still in `"Warming up"` > 2 min after an observed reset transitions to
+  `"No reading, check sensor"` (`legacyCheckSensor` on `DeviceSnapshot`), recovering immediately if a non-zero
+  reading arrives.
+- **Tests (`test/legacy_prediction_test.dart`).** Covers defensive parsing, card text, notification de-duplication,
+  `HomeShell` dispatch, and > 2 min stuck warm-up behaviour.

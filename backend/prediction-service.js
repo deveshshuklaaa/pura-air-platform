@@ -155,7 +155,7 @@ function compactPayload(d, outputs, aqi, t) {
 function createService(options) {
   const {
     deviceId, rtdb, mode = 'shadow', now = Date.now, recordingsDir = RECORDINGS_DIR, profilesDoc,
-    profileName = null, log = (line) => console.log(line),
+    profileName = null, log = (line) => console.log(line), onStop = null,
   } = options;
   const targets = allowedWritePaths(mode, deviceId);
   const profile = profileName || profilesDoc.default_profile;
@@ -163,6 +163,7 @@ function createService(options) {
   const decisionCfg = decision.resolveDecisionConfig(profilesDoc, profile);
   const policyFile = path.join(recordingsDir, `${deviceId}-policy-state.json`);
   const compareFile = path.join(recordingsDir, `${deviceId}-shadow-compare.jsonl`);
+  const stopFile = path.join(recordingsDir, `STOP-${deviceId}`);
 
   let history = [];
   let latest = { sensors: null, state: null };
@@ -228,8 +229,15 @@ function createService(options) {
     return writeInFlight;
   }
 
-  // One evaluation: decide, persist policy state, append a detailed comparison line, publish if due.
+  // One evaluation: check stop file, else decide, persist policy state, append compare line, publish if due.
   function tick() {
+    if (fs.existsSync(stopFile)) {
+      if (onStop) {
+        onStop();
+        return null;
+      }
+      return stop();
+    }
     const { t, payload, d, outputs, latestClean } = evaluate();
     lastDecision = { t, fan: payload.fan, mist: payload.mist, latestClean };
     fs.mkdirSync(recordingsDir, { recursive: true });
@@ -301,6 +309,7 @@ function createService(options) {
     } catch (error) {
       lastWriteResult = `fail(${error && error.code ? error.code : 'error'})`;
     }
+    try { if (fs.existsSync(stopFile)) fs.unlinkSync(stopFile); } catch { /* ignore */ }
     log(`prediction service stopped mode=${mode} write=${lastWriteResult}`);
   }
 
@@ -380,15 +389,16 @@ function main(argv = process.argv.slice(2)) {
     console.error(`firebase init failed (${error && error.name ? error.name : 'error'}); check credentials and FIREBASE_DATABASE_URL`);
     return 1;
   }
-  const service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile });
-  service.start();
   let stopping = false;
+  let service;
   const shutdown = () => {
     if (stopping) return;
     stopping = true;
     const hardExit = setTimeout(() => process.exit(1), 10000);
     service.stop().finally(() => { clearTimeout(hardExit); process.exit(0); });
   };
+  service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile, onStop: shutdown });
+  service.start();
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   return null;
