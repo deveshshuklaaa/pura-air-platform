@@ -385,3 +385,87 @@ test('pipeline: reboot zeros are not clean air and do not hide a real PM level',
   assert.equal(at.status, 'EXCEEDED'); // the zeros did not pull the smoothed value down
   assert.ok(at.current > 59);
 });
+
+// --- P3: forecast model input (ai-client.js decisionInput) ---
+// PM action 60 as in the home profile. `model` is the 7th decide() argument.
+const PM60 = (current, status = 'CLEAR', slope = 0) => ({
+  pm25: out('pm25', status, { current, slope, action: 60, warn: 36 }), pm10: out('pm10', 'CLEAR', { current: current * 1.4, action: 100, warn: 60 }),
+});
+const highModel = { p50_10: 64, p50_30: 72, trend: 'rising' };
+function runModel(steps, profile = {}, state = initialPolicyState()) {
+  const results = [];
+  for (const [sec, outputs, model, latest = humid(sec, 50), link = null] of steps) {
+    const r = decide(outputs, latest, state, T0 + sec * S, profile, link, model);
+    state = r.nextPolicyState;
+    results.push({ sec, ...r });
+  }
+  return results;
+}
+
+test('model: p50 >= action and rising counts as one APPROACHING evaluation; fan ON only after K = 3', () => {
+  const r = runModel([[0, PM60(45), highModel], [5, PM60(46), highModel], [10, PM60(47), highModel]]);
+  assert.deepEqual(r.map((x) => x.fan), [false, false, true]);
+  assert.deepEqual(r.map((x) => x.reason), ['pending: forecast 10 min: 64', 'pending: forecast 10 min: 64', 'fan on: forecast 10 min: 64']);
+  assert.match(r[2].reasons[0], /^forecast 10 min: 64 \(model p50 >= action 60, rising\) for 3 consecutive evaluations: fan ON$/);
+  // 30 min horizon when 10 min is below action.
+  assert.equal(runModel([[0, PM60(45), { p50_10: 55, p50_30: 72, trend: 'rising' }]])[0].reason, 'pending: forecast 30 min: 72');
+  // A gap in the model input resets the count, like a CLEAR TPF evaluation.
+  const gap = runModel([[0, PM60(45), highModel], [5, PM60(45), highModel], [10, PM60(45), null], [15, PM60(45), highModel]]);
+  assert.deepEqual(gap.map((x) => x.nextPolicyState.pm_trigger_count), [1, 2, 0, 1]);
+});
+
+test('model: no trigger below action, when not rising, or without a pm25 action level', () => {
+  for (const model of [{ p50_10: 59, p50_30: 59.9, trend: 'rising' }, { p50_10: null, p50_30: null, trend: 'rising' }]) {
+    const r = runModel([[0, PM60(45), model], [5, PM60(45), model], [10, PM60(45), model]]);
+    assert.deepEqual(r.map((x) => x.fan), [false, false, false]);
+    assert.equal(r[2].reason, 'PM clear');
+  }
+  // Not rising: no smoothed current, and the runtime's trend is not "rising".
+  const flat = { pm25: { ...out('pm25', 'CLEAR', { action: 60 }), current: null }, pm10: out('pm10', 'CLEAR', { action: 100 }) };
+  assert.equal(runModel([[0, flat, { p50_10: 70, p50_30: 70, trend: 'steady' }]])[0].nextPolicyState.pm_trigger_count, 0);
+  assert.equal(runModel([[0, flat, { p50_10: 70, p50_30: 70, trend: 'rising' }]])[0].nextPolicyState.pm_trigger_count, 1);
+  const noAction = { pm25: { ...out('pm25', 'CLEAR'), threshold_action: null }, pm10: out('pm10', 'CLEAR', { action: 100 }) };
+  assert.equal(runModel([[0, noAction, highModel]])[0].nextPolicyState.pm_trigger_count, 0);
+});
+
+test('model: undefined = no model (identical to before); null = unavailable, TPF only, reason says so', () => {
+  const steps = [[0, PM60(45)], [5, PM60(70, 'EXCEEDED')], [10, PM60(70, 'EXCEEDED')], [15, PM60(70, 'EXCEEDED')], [400, PM60(20)], [800, PM60(20)]];
+  let a = initialPolicyState();
+  let b = initialPolicyState();
+  for (const [sec, o] of steps) {
+    const x = decide(o, humid(sec, 50), a, T0 + sec * S, {});
+    const y = decide(o, humid(sec, 50), b, T0 + sec * S, {}, null, undefined);
+    assert.deepEqual(y, x);
+    a = x.nextPolicyState; b = y.nextPolicyState;
+  }
+  const un = runModel([[0, PM60(20), null], [5, PM60(70, 'EXCEEDED'), null], [10, PM60(70, 'EXCEEDED'), null], [15, PM60(70, 'EXCEEDED'), null]]);
+  assert.equal(un[0].reason, 'PM clear, model unavailable');
+  assert.ok(un[0].reasons.includes('model unavailable: TPF only'));
+  assert.deepEqual(un.map((x) => x.fan), [false, false, false, true]); // TPF still drives the fan
+  assert.equal(un[3].reason, 'fan on: pm25 EXCEEDED');
+});
+
+test('model: every safety rule is unchanged (stale fail-safe, waiting, warm-up hold, minimum ON/OFF, mist disabled)', () => {
+  // Stale device: fail-safe ON whatever the model says (here: clean forecast).
+  const calm = { p50_10: 5, p50_30: 5, trend: 'falling' };
+  assert.deepEqual(pick(runModel([[0, PM60(10), calm, { t_ms: T0 - 200 * S, humidity: 50 }]])[0]), [true, false, 'device data stale']);
+  // Waiting for the first device update: hold the device's fan even with a high forecast.
+  assert.deepEqual(pick(runModel([[0, PM60(45), highModel, humid(0, 50, false), { update_seen: false, attached_at_ms: T0, device_fan: false }]])[0]),
+    [false, false, 'waiting for device update']);
+  // Warming up (no PM history): the service's own last fan, never the model.
+  const warm = runModel([[0, noPm(), highModel], [5, noPm(), highModel], [10, noPm(), highModel]]);
+  assert.ok(warm.every((x) => x.fan === false && x.reason === 'service warming up'));
+  // Minimum OFF time holds a model trigger 60 s after the fan went OFF.
+  const offAt = { ...initialPolicyState(), fan: false, fan_changed_ms: T0 - 60 * S };
+  const held = runModel([[0, PM60(45), highModel], [5, PM60(45), highModel], [10, PM60(45), highModel]], {}, offAt);
+  assert.deepEqual([held[2].fan, held[2].reason], [false, 'fan off: minimum OFF time']);
+  // Mist stays OFF (disabled by default) even in dry air with a calm forecast.
+  assert.ok(runModel([[0, PM60(10), calm, humid(0, 20)]])[0].reasons.includes('mist disabled'));
+  // Release is blocked while the model still predicts >= action; it resumes when the forecast clears.
+  const on = { ...initialPolicyState(), fan: true, fan_changed_ms: T0 - 900 * S, fan_reason: 'pm' };
+  const r = runModel([[0, PM60(30), highModel], [400, PM60(30), highModel], [405, PM60(30), calm], [710, PM60(30), calm]], {}, on);
+  assert.deepEqual(r.map((x) => [x.fan, x.reason]), [
+    [true, 'fan on: forecast 10 min: 64'], [true, 'fan on: forecast 10 min: 64'], [true, 'fan on: release hold'], [false, 'fan off: PM clear'],
+  ]);
+});
+function pick(x) { return [x.fan, x.mist, x.reason]; }

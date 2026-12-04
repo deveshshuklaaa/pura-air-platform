@@ -1,0 +1,20 @@
+# AI sidecar runtime, Python 3.11 (pandas 3.x and numpy 2.4 need >= 3.11). Exact pins; installs cleanly on
+# Windows x64 from PyPI (checked 4 Dec 2026). Runtime only: no torch, no training or server packages.
+#
+# Why these versions: the source repository pins two different sets, ai/requirements.txt (pandas 3.1.1,
+# onnxruntime 1.31.1, plus CUDA torch for training) and server/requirements.txt (pandas 3.1.2,
+# onnxruntime 1.32.0, plus FastAPI/Firebase). They cannot share one environment. We take the ai/ set,
+# the one the models were trained and validated with, because the runtime recomputes the training
+# features with pandas and runs airnet.onnx with onnxruntime; nothing from server/ is needed.
+numpy==2.4.6
+pandas==3.1.1
+scipy==1.17.1
+lightgbm==4.7.0
+onnxruntime==1.31.1
+# transitive (pinned so a fresh install matches the tested one)
+python-dateutil==4.0.0
+tzdata==2026.6
+narwhals==2.30.0
+flatbuffers==25.12.19
+protobuf==7.36.2
+packaging==26.4

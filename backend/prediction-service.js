@@ -17,7 +17,14 @@
 // - History (FINAL-2): each completed minute is written as one Firestore doc
 //   devices/<id>/history/<bucket_start_ms> through writeHistoryGuarded() in history.js, which allows
 //   exactly HISTORY_WRITE_PATH (devices/<id>/history/<numeric id>). Failed writes are retried on later
-//   ticks with one log line per failure. History accrues only while this service runs.
+//   ticks with one log line per failure. History accrues only while this service runs. --no-history
+//   turns it off (no history store: nothing is written to Firestore).
+// - Forecast and cause models (P3): ai-client.js runs the AI sidecar (ai-sidecar/sidecar.py). At most one
+//   request per 60 s with the last 180 min of CLEANED samples (mist-contaminated and reboot warm-up PM sent
+//   as null); a 3 s timeout restarts the sidecar with backoff; the 5 s loop never waits for it. An answer
+//   older than 120 s is unavailable: decision.js then runs TPF only (reason "model unavailable").
+//   The model only adds APPROACHING evaluations toward the trigger count (decision.js); every safety rule
+//   is unchanged. --no-model runs without the sidecar (behaviour exactly as before the model).
 // - Without dev1's ESP1 staleness patch (contract §7) a crashed live service leaves the relays in their
 //   last state; the shutdown write sets fan:false, mist:false on every active path.
 const fs = require('node:fs');
@@ -28,6 +35,7 @@ const decision = require('./decision');
 const { cpcbAqi } = require('./cpcb-aqi');
 const { buildForecast } = require('./forecast.js');
 const hist = require('./history');
+const ai = require('./ai-client');
 
 const WRITE_PATHS_BY_MODE = Object.freeze({
   shadow: Object.freeze(['devices/<id>/forecast_shadow']),
@@ -48,6 +56,8 @@ const EVALUATE_EVERY_MS = 5000;
 const REFRESH_MS = 25000;
 const STATUS_EVERY_MS = 30000;
 const HISTORY_MS = 30 * 60 * 1000;
+const MODEL_HISTORY_MS = 180 * 60 * 1000; // the forecast runtime uses up to 180 min (features.MAX_HISTORY)
+const MODEL_ALERT_AQI = 100; // CPCB AQI 100 = PM2.5 60 ug/m3, the pm25 action level
 const FORECAST_POINTS = 60; // as durable-telemetry.js feeds buildForecast
 const TPF_PARAMETERS = ['pm25', 'pm10', 'co2'];
 const MAX_PAYLOAD_BYTES = 700;
@@ -142,8 +152,26 @@ function alertCodes(d, outputs) {
   return codes.slice(0, 3);
 }
 
-// The compact payload written to forecast / forecast_shadow (P2b). Detail stays in the compare log.
-function compactPayload(d, outputs, aqi, t) {
+// Model request body: the last 180 min of cleaned samples on the receipt clock. PM the cleaner flags
+// (mist contamination, reboot warm-up) is sent as null, as TPF ignores it.
+function modelRequest(samples, t) {
+  return {
+    now_ms: t,
+    alert_aqi: MODEL_ALERT_AQI,
+    history: samples.filter((s) => s.t_ms >= t - MODEL_HISTORY_MS && s.t_ms <= t).map((s) => {
+      const pmOk = !s.pm_contaminated && !s.reboot_warmup;
+      return {
+        ts_ms: s.t_ms, pm25: pmOk ? s.pm25 : null, pm10: pmOk ? s.pm10 : null, pm1: pmOk ? s.pm1 : null,
+        co2: s.co2, temperature: s.temperature, humidity: s.humidity,
+      };
+    }),
+  };
+}
+
+// The compact payload written to forecast / forecast_shadow (P2b, P3 adds fc and cause). Detail stays in
+// the compare log. fc: model PM2.5 percentiles (ug/m3) and minutes to AQI 100, integers or null; null
+// when no fresh model answer. cause: a named cause only when the model is sure, else null.
+function compactPayload(d, outputs, aqi, t, answer = null) {
   return {
     fan: d.fan === true,
     mist: d.mist === true,
@@ -156,6 +184,8 @@ function compactPayload(d, outputs, aqi, t) {
       return [p, { s, eta: s === 'APPROACHING' && Number.isFinite(o.eta_s) ? Math.round(o.eta_s) : null }];
     })),
     alerts: alertCodes(d, outputs),
+    fc: ai.compactForecast(answer),
+    cause: ai.compactCause(answer),
     reason: d.reason,
     v: decision.POLICY_VERSION,
   };
@@ -164,7 +194,7 @@ function compactPayload(d, outputs, aqi, t) {
 function createService(options) {
   const {
     deviceId, rtdb, mode = 'shadow', now = Date.now, recordingsDir = RECORDINGS_DIR, profilesDoc,
-    profileName = null, log = (line) => console.log(line), onStop = null, historyStore = null,
+    profileName = null, log = (line) => console.log(line), onStop = null, historyStore = null, aiClient = null,
   } = options;
   const targets = allowedWritePaths(mode, deviceId);
   const profile = profileName || profilesDoc.default_profile;
@@ -175,6 +205,7 @@ function createService(options) {
   const stopFile = path.join(recordingsDir, `STOP-${deviceId}`);
 
   let history = [];
+  let modelEvents = []; // the last MODEL_HISTORY_MS of events, for the AI sidecar only
   let latest = { sensors: null, state: null };
   let policyState = decision.initialPolicyState();
   let lastWritten = null; // { at, signature }
@@ -207,6 +238,17 @@ function createService(options) {
     fs.appendFileSync(recordingFile(recordingsDir, deviceId, t), `${JSON.stringify(event)}\n`);
     history.push(event);
     history = history.filter((e) => e.received_at_ms >= t - HISTORY_MS);
+    if (aiClient) {
+      modelEvents.push(event);
+      if (modelEvents[0].received_at_ms < t - MODEL_HISTORY_MS - 60000) modelEvents = modelEvents.filter((e) => e.received_at_ms >= t - MODEL_HISTORY_MS);
+    }
+  }
+
+  // Starts a model request when one is due (never waits), then returns the fresh answer or null.
+  function modelAnswer(t) {
+    if (!aiClient) return null;
+    aiClient.request(() => modelRequest(cleanSamples(modelEvents, { settle_s: decisionCfg.settle_s }).samples, t));
+    return aiClient.fresh(t);
   }
 
   function evaluate() {
@@ -218,12 +260,14 @@ function createService(options) {
       outputs[p] = tpf.evaluateParameter({ parameter: p, samples: toTpfSamples(samples, p), now: t, thresholds: thresholds[p], source: 'server' });
     }
     const deviceFan = latest.state && typeof latest.state.fan === 'boolean' ? latest.state.fan : null;
+    const answer = modelAnswer(t);
+    const model = aiClient ? ai.decisionInput(answer) : undefined; // undefined = no model configured
     const d = decision.decide(outputs, latestClean, policyState, t, decisionCfg, {
       update_seen: link.updateSeenAt !== null, attached_at_ms: link.attachedAt, device_fan: deviceFan,
-    });
+    }, model);
     policyState = d.nextPolicyState;
-    const payload = compactPayload(d, outputs, aqiForecast(samples, t), t);
-    return { t, payload, d, outputs, latestClean, samples };
+    const payload = compactPayload(d, outputs, aqiForecast(samples, t), t, answer);
+    return { t, payload, d, outputs, latestClean, samples, modelStatus: aiClient ? (model ? 'fresh' : 'unavailable') : 'off' };
   }
 
   // Queues every newly completed minute (on stop: every minute so far) and writes the queue.
@@ -277,8 +321,8 @@ function createService(options) {
       }
       return stop();
     }
-    const { t, payload, d, outputs, latestClean, samples } = evaluate();
-    lastDecision = { t, fan: payload.fan, mist: payload.mist, latestClean };
+    const { t, payload, d, outputs, latestClean, samples, modelStatus } = evaluate();
+    lastDecision = { t, fan: payload.fan, mist: payload.mist, latestClean, modelStatus };
     fs.mkdirSync(recordingsDir, { recursive: true });
     writeFileAtomic(policyFile, JSON.stringify(policyState));
     const c = latestClean || {};
@@ -291,7 +335,7 @@ function createService(options) {
         status: outputs[p].status, eta_s: outputs[p].eta_s, confidence: outputs[p].confidence,
         current: outputs[p].current, samples_used: outputs[p].samples_used,
       }])),
-      alerts: d.alerts, reasons: d.reasons,
+      alerts: d.alerts, reasons: d.reasons, model: { status: modelStatus, fc: payload.fc, cause: payload.cause },
     })}\n`);
     const writes = [publish(payload, t), flushHistory(t, samples)].filter(Boolean);
     return writes.length ? Promise.all(writes) : null;
@@ -305,7 +349,7 @@ function createService(options) {
     else if (c) device = t - c.t_ms <= decisionCfg.device_stale_s * 1000 ? 'fresh' : 'stale';
     const line = `status mode=${mode} device=${device} last_counter=${c ? c.counter : '-'} `
       + `fan=${lastDecision ? (lastDecision.fan ? 'ON' : 'OFF') : '-'} mist=${lastDecision ? (lastDecision.mist ? 'ON' : 'OFF') : '-'} `
-      + `write=${lastWriteResult} history=${historyResult}`;
+      + `write=${lastWriteResult} history=${historyResult} model=${aiClient ? aiClient.status(t) : 'off'}`;
     log(line);
     return line;
   }
@@ -314,6 +358,11 @@ function createService(options) {
     const t = now();
     const warm = loadRecentEvents(recordingsDir, deviceId, t);
     history = warm.events;
+    if (aiClient) {
+      modelEvents = loadRecentEvents(recordingsDir, deviceId, t, MODEL_HISTORY_MS).events;
+      aiClient.start();
+      log(`model sidecar starting warm_start_events=${modelEvents.length}`);
+    }
     const last = history[history.length - 1];
     if (last) latest = { sensors: last.sensors ?? null, state: last.state ?? null };
     policyState = loadPolicyState(policyFile);
@@ -340,6 +389,7 @@ function createService(options) {
   async function stop() {
     for (const id of timers) clearInterval(id);
     timers.length = 0;
+    if (aiClient) aiClient.stop();
     for (const off of unsubscribers) off();
     unsubscribers = [];
     if (writeInFlight) await writeInFlight;
@@ -372,6 +422,7 @@ const USAGE = [
   'usage: node prediction-service.js --device <id> --shadow --i-approve-shadow-write [--profile <name>]',
   '       node prediction-service.js --device <id> --live --i-approve-shadow-write --i-approve-live-forecast',
   '                                   [--i-approve-live-mist] [--profile <name>]',
+  '       either form also takes [--no-model] (no AI sidecar: TPF only) and [--no-history] (no Firestore history).',
   '',
   '--shadow writes ONLY devices/<id>/forecast_shadow. --live writes devices/<id>/forecast (drives the relays',
   'in SMART mode) and devices/<id>/forecast_shadow. Live mode with mist_enabled=true also needs --i-approve-live-mist.',
@@ -381,7 +432,7 @@ const USAGE = [
 ].join('\n');
 
 function parseArgs(argv) {
-  const args = { device: null, shadow: false, live: false, approveShadow: false, approveLive: false, approveLiveMist: false, profile: null, help: false };
+  const args = { device: null, shadow: false, live: false, approveShadow: false, approveLive: false, approveLiveMist: false, profile: null, help: false, model: true, history: true };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--device') args.device = argv[++i];
@@ -391,6 +442,8 @@ function parseArgs(argv) {
     else if (flag === FLAGS.liveForecast) args.approveLive = true;
     else if (flag === FLAGS.liveMist) args.approveLiveMist = true;
     else if (flag === '--profile') args.profile = argv[++i];
+    else if (flag === '--no-model') args.model = false;
+    else if (flag === '--no-history') args.history = false;
     else if (flag === '--help' || flag === '-h') args.help = true;
     else throw new Error(`unknown argument: ${flag}`);
   }
@@ -432,7 +485,7 @@ function main(argv = process.argv.slice(2)) {
     const { initFirebase } = require('./firebase');
     const fb = initFirebase();
     rtdb = firebaseAdapter(fb.rtdb);
-    historyStore = hist.firestoreHistoryStore(fb.firestore);
+    historyStore = args.history ? hist.firestoreHistoryStore(fb.firestore) : null;
   } catch (error) {
     console.error(`firebase init failed (${error && error.name ? error.name : 'error'}); check credentials and FIREBASE_DATABASE_URL`);
     return 1;
@@ -445,7 +498,8 @@ function main(argv = process.argv.slice(2)) {
     const hardExit = setTimeout(() => process.exit(1), 10000);
     service.stop().finally(() => { clearTimeout(hardExit); process.exit(0); });
   };
-  service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile, onStop: shutdown, historyStore });
+  const aiClient = args.model ? ai.createAiClient({ log: (line) => console.log(line) }) : null;
+  service = createService({ deviceId: args.device, rtdb, mode: gate.mode, profilesDoc, profileName: gate.profile, onStop: shutdown, historyStore, aiClient });
   service.start();
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -458,7 +512,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  WRITE_PATHS_BY_MODE, HISTORY_WRITE_PATH, FLAGS, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS, MAX_PAYLOAD_BYTES, STATUS_CODES,
-  allowedWritePaths, writeGuarded, firebaseAdapter, loadRecentEvents, loadPolicyState, aqiForecast,
+  WRITE_PATHS_BY_MODE, HISTORY_WRITE_PATH, FLAGS, REFRESH_MS, EVALUATE_EVERY_MS, HISTORY_MS, MODEL_HISTORY_MS, MAX_PAYLOAD_BYTES, STATUS_CODES,
+  allowedWritePaths, writeGuarded, firebaseAdapter, loadRecentEvents, loadPolicyState, aqiForecast, modelRequest,
   alertCodes, compactPayload, createService, parseArgs, checkStart, main, recordingFile,
 };

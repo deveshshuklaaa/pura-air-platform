@@ -280,7 +280,8 @@ void main() {
       // The firmware AQI never reaches the display, whatever its value.
       for (final deviceAqi in [null, -1, 501, 67.5, '67', 300]) {
         final d = makeLegacyDevice(state: legacyState(extra: {'aqi': deviceAqi, 'pm25': 75, 'pm10': 40}));
-        expect(d.snapshot.aqi, 149, reason: 'aqi=$deviceAqi');
+        // Continuous CPCB breakpoints: 100 + 100 * (75 - 60) / 30 = 150.
+        expect(d.snapshot.aqi, 150, reason: 'aqi=$deviceAqi');
         expect(d.snapshot.aqiCategory, 'Moderately polluted');
       }
       // Missing PM -> Unavailable, never 0.

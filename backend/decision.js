@@ -13,6 +13,9 @@
 //                device_fan }. update_seen === false means no sensors.counter change has been received
 //                since the listener attached (the first snapshot is a baseline only): hold the device's
 //                fan, mist OFF, reason "waiting for device update"; after device_stale_s -> stale fail-safe.
+//   model        optional forecast-model input (ai-client.js decisionInput): { p50_10, p50_30, trend } from a
+//                fresh sidecar answer (<= 120 s old). undefined = no model configured (behaviour exactly as
+//                before); null = model configured but unavailable: TPF only, reason "model unavailable".
 //   reason       one short string for compact payloads; `reasons` keeps the full sentences.
 //
 // The fan/mist booleans have the shape of the SMART-mode `forecast` (contract §5). This module writes
@@ -24,6 +27,13 @@
 //   rising, continuously for release_hold_s. "Not rising" (F2, default): slope <= 0, or the trend stays
 //   below action * (1 - margin) over release_hold_s; release_strict_slope = true keeps slope <= 0 only.
 //   Minimum ON / OFF times hold ordinary changes. CO2 never drives the fan: it raises a `ventilate` alert.
+// Forecast model (P3, AI sidecar)
+//   A fresh model forecast whose p50 PM2.5 at 10 or 30 min is >= the pm25 action level and above the
+//   current (smoothed) PM2.5 counts as ONE APPROACHING evaluation toward trigger_count, exactly like a TPF
+//   parameter; while it holds, PM is not calm, so the fan is not released. It never switches the fan by
+//   itself and is consulted only after the stale, waiting, warming-up and mist checks, so every rule
+//   below (fail-safe, warm-up hold, minimum ON/OFF times, mist) applies unchanged. TPF stays the fallback
+//   and the only CO2 path. Reason names the source, e.g. "forecast 30 min: 72".
 // Missing data (F3, owner decision)
 //   Device STALE (latestClean missing or no new sensors.counter for more than device_stale_s, measured on
 //   receipt time): fan ON, mist OFF, reason "device data stale" (fail-safe; overrides minimum OFF).
@@ -42,7 +52,7 @@
 //   Forced OFF after mist_max_on_s.
 const { STATUS, PM_PARAMETERS } = require('./tpf');
 
-const POLICY_VERSION = 'p2c-1';
+const POLICY_VERSION = 'p3a-1';
 
 const DEFAULTS = Object.freeze({
   trigger_count: 3,
@@ -94,7 +104,23 @@ function initialPolicyState() {
   };
 }
 
-const describe = (o) => `${o.parameter} ${o.status}` + (finite(o.eta_s) ? ` (eta ${Math.round(o.eta_s)} s)` : '');
+const isModel = (o) => o.parameter === 'forecast';
+const label = (o) => (isModel(o) ? `forecast ${o.horizon_min} min: ${o.p50}` : `${o.parameter} ${o.status}`);
+const describe = (o) => (isModel(o) ? `${label(o)} (model p50 >= action ${o.threshold_action}, rising)`
+  : `${o.parameter} ${o.status}` + (finite(o.eta_s) ? ` (eta ${Math.round(o.eta_s)} s)` : ''));
+
+// The model's APPROACHING-equivalent: p50 at 10 (else 30) min >= pm25 action and above the current
+// smoothed PM2.5 (rising). The runtime's own trend word is used only when TPF has no current value.
+function modelTrigger(model, pm25) {
+  if (!model || typeof model !== 'object' || !pm25 || !finite(pm25.threshold_action)) return null;
+  for (const h of [10, 30]) {
+    const p50 = model[`p50_${h}`];
+    if (!finite(p50) || p50 < pm25.threshold_action) continue;
+    const rising = finite(pm25.current) ? p50 > pm25.current : model.trend === 'rising';
+    if (rising) return { parameter: 'forecast', status: STATUS.APPROACHING, horizon_min: h, p50: Math.round(p50), threshold_action: pm25.threshold_action };
+  }
+  return null;
+}
 
 // F2: slope <= 0, or (unless strict) a trend that stays below action * (1 - margin) over release_hold_s.
 function notRising(o, cfg) {
@@ -104,7 +130,7 @@ function notRising(o, cfg) {
   return !cfg.release_strict_slope && o.current + o.slope_per_min * (cfg.release_hold_s / 60) < floor;
 }
 
-function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
+function decide(tpf, latestClean, policyState, now, profile = {}, link = null, model = undefined) {
   if (!finite(now)) throw new TypeError('now must be a finite epoch-ms number');
   const cfg = validateConfig({ ...DEFAULTS, ...profile });
   const outputs = tpf && typeof tpf === 'object' ? tpf : {};
@@ -117,7 +143,8 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
   // --- Fan ---
   const fanParams = cfg.mq135_drives_fan ? [...PM_PARAMETERS, 'mq135'] : PM_PARAMETERS;
   const fanOutputs = fanParams.map((p) => outputs[p]).filter(Boolean);
-  const triggering = fanOutputs.filter((o) => TRIGGERING.has(o.status));
+  const fromModel = modelTrigger(model, outputs.pm25);
+  const triggering = [...fanOutputs.filter((o) => TRIGGERING.has(o.status)), ...(fromModel ? [fromModel] : [])];
   const pmInsufficient = PM_PARAMETERS.every((p) => !outputs[p] || outputs[p].status === STATUS.INSUFFICIENT_DATA);
   const latestT = latestClean && finite(latestClean.t_ms) ? latestClean.t_ms : null;
   const deviceStale = latestT === null || now - latestT > s(cfg.device_stale_s);
@@ -171,18 +198,18 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
     if (st.pm_trigger_count >= cfg.trigger_count) {
       wantFan = true;
       wantReason = 'pm';
-      primary = `fan on: ${triggering[0].parameter} ${triggering[0].status}`;
+      primary = `fan on: ${label(triggering[0])}`;
       reasons.push(`${triggering.map(describe).join(', ')} for ${st.pm_trigger_count} consecutive evaluations: fan ON`);
     } else if (triggering.length) {
-      primary = 'PM trigger pending';
+      primary = isModel(triggering[0]) ? `pending: ${label(triggering[0])}` : 'PM trigger pending';
       reasons.push(`${triggering.map(describe).join(', ')} (${st.pm_trigger_count}/${cfg.trigger_count} consecutive): fan not yet ON`);
     }
   } else {
-    const calm = fanOutputs.length > 0 && fanOutputs.every((o) => finite(o.current) && finite(o.threshold_action)
+    const calm = !fromModel && fanOutputs.length > 0 && fanOutputs.every((o) => finite(o.current) && finite(o.threshold_action)
       && o.current < o.threshold_action * (1 - cfg.release_margin_fraction) && notRising(o, cfg));
     if (!calm) {
       st.release_since_ms = null;
-      primary = 'fan on: PM not clear';
+      primary = triggering.length === 1 && fromModel ? `fan on: ${label(fromModel)}` : 'fan on: PM not clear';
       if (triggering.length) reasons.push(`${triggering.map(describe).join(', ')}: fan stays ON`);
       else reasons.push(`PM not yet below action - ${cfg.release_margin_fraction * 100}% with a non-rising trend: fan stays ON`);
     } else {
@@ -275,12 +302,14 @@ function decide(tpf, latestClean, policyState, now, profile = {}, link = null) {
     if (wantMist) { st.mist_on_since_ms = now; } else { st.mist_on_since_ms = null; st.mist_off_ms = now; }
   }
 
+  if (model === null) reasons.push('model unavailable: TPF only');
   if (primary === null) {
     if (st.mist) primary = 'mist on: dry air';
     else if (alerts.length) primary = 'co2: ventilate';
+    else if (model === null) primary = st.fan ? 'fan on, model unavailable' : 'PM clear, model unavailable';
     else primary = st.fan ? 'fan on' : 'PM clear';
   }
   return { fan: st.fan === true, mist: st.mist === true, reason: primary, reasons, alerts, nextPolicyState: st };
 }
 
-module.exports = { POLICY_VERSION, DEFAULTS, resolveDecisionConfig, initialPolicyState, decide, notRising };
+module.exports = { POLICY_VERSION, DEFAULTS, resolveDecisionConfig, initialPolicyState, decide, notRising, modelTrigger };

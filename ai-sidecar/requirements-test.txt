@@ -1,0 +1,6 @@
+# Tests only (pytest ai-sidecar/tests)
+-r requirements.txt
+pytest==8.3.5
+iniconfig==2.3.1
+pluggy==1.7.0
+colorama==0.4.6
