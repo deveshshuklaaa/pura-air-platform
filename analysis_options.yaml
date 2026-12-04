@@ -1,5 +1,11 @@
 include: package:flutter_lints/flutter.yaml
 
+# app/ is a separate Flutter package on a newer SDK (see app/PROVENANCE.md);
+# it is analyzed and tested from its own folder.
+analyzer:
+  exclude:
+    - app/**
+
 linter:
   rules:
     prefer_single_quotes: true
