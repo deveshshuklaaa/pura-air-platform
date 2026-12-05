@@ -1,5 +1,21 @@
 # PuraAir
 
+## Current state (`v1.1-integrated`, 5 Dec 2026)
+
+- **Unit:** `TEST-001` on the flashed legacy ESP1/ESP2 firmware, writing Firebase RTDB
+  (`docs/development/PURA_AIR_RTDB_CONTRACT.md`).
+- **Prediction service:** `backend/prediction-service.js` (laptop-hosted): cleaning, TPF, decision policy,
+  Firestore history, and the forecast/cause models through the AI sidecar (`ai-sidecar/`).
+  Runbook: `docs/development/PREDICTION_SERVICE_RUNBOOK.md`.
+- **Current app:** `app/` (Dhruv Sharma's UI), built with `--dart-define=BACKEND=rtdb` on Flutter 3.47.1
+  (`app/PROVENANCE.md`). The root Flutter app (`lib/`, Flutter 3.38.9) is the fallback.
+- **Read first:** `docs/FINAL_PROJECT_REPORT.md`, `docs/HANDOFF.md`, `docs/DEMO_SCRIPT.md`,
+  `docs/development/INTEGRATION_RUNS_5DEC.md`. Credits: `docs/CREDITS.md`.
+
+The sections below describe the root app and the earlier v2 backend model; they are kept for reference.
+
+## Root app and v2 backend (earlier notes)
+
 Phase 1A changes device authorization and the claim/pair/remove contract. Read [Authorization and migration](docs/development/AUTHORIZATION_SECURITY.md) and [verification results](docs/development/PHASE_1A_RESULTS.md). Device registry/credentials are private; clients use the trusted backend API for management. Older direct-write instructions below describe the pre-migration model and must not be used for this revision. Set `--dart-define=PURA_API_BASE_URL=https://your-reviewed-backend.example` when running/building the app.
 
 Flutter app for the PURA AIR IoT dashboard (dark futuristic UI).

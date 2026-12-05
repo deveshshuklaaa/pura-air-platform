@@ -1,8 +1,8 @@
-# PURA AIR prediction service: runbook (P2c)
+# PURA AIR prediction service: runbook (P3a)
 
 `backend/prediction-service.js` runs on the laptop. It reads the live unit (`TEST-001`), decides
 fan/mist every 5 s, and publishes a small payload. It also writes one Firestore history doc per
-completed minute (§10). It has two modes:
+completed minute (§10) and asks the AI sidecar for a PM2.5 forecast and cause (§11). It has two modes:
 
 | Mode | Writes | Effect on the unit |
 | --- | --- | --- |
@@ -56,7 +56,8 @@ node prediction-service.js --device TEST-001 --shadow --i-approve-shadow-write
 - **Start line:** `prediction service starting mode=shadow device=TEST-001 profile=home
   mist_enabled=false warm_start_events=N targets=forecast_shadow history=on`.
 - **Status line every 30 s:** `status mode=shadow device=<state> last_counter=N fan=ON|OFF
-  mist=ON|OFF write=ok|pending|fail(code) history=none|ok|pending(N)|off`, where `<state>` is one of:
+  mist=ON|OFF write=ok|pending|fail(code) history=none|ok|pending(N)|off model=fresh|stale|off`
+  (`model` is the sidecar process, §11), where `<state>` is one of:
   - `waiting`: attached, but no `sensors.counter` change seen yet. The first snapshot is only a
     baseline.
   - `fresh`: the counter changes.
@@ -69,6 +70,15 @@ node prediction-service.js --device TEST-001 --shadow --i-approve-shadow-write
 
 Let it run for **at least 1 hour with the unit online**, ideally including some SMART-mode time and
 normal household activity.
+
+**Shadow runs do not write history**: add `--no-history`, so the only write is `forecast_shadow`
+(history is for live runs the owner approves). Without the flag the start line says `history=on`;
+stop at once if that was not intended (a stop still flushes the current minute).
+
+**Keep the laptop awake** for the whole run (power settings, lid open). On 4 Dec a 30-min check
+was lost to sleep: no lines for 2.2 h, then a stale line and a hard exit on wake. After any exit other
+than `stopped ... write=ok`, check for a leftover `recordings\STOP-<id>` and delete it before the next
+start, or the next run stops on its first tick.
 
 ## 3. Summarise the shadow run
 
@@ -178,7 +188,7 @@ loses power or loses network without the final write, the unit in SMART keeps th
 | File | Content |
 | --- | --- |
 | `TEST-001-YYYY-MM-DD.jsonl` (UTC date) | Every received event `{received_at_ms, kind: "sensors"\|"state", sensors, state}`, as read. On start the last 30 min are reloaded |
-| `TEST-001-shadow-compare.jsonl` | One detailed line per evaluation (both modes): `t, mode, shadow_fan, shadow_mist, reason, device_mode, device_fan, device_mist, device_update_seen, pm25, co2, humidity, tpf{status, eta_s, confidence, current, samples_used}, alerts, reasons` |
+| `TEST-001-shadow-compare.jsonl` | One detailed line per evaluation (both modes): `t, mode, shadow_fan, shadow_mist, reason, device_mode, device_fan, device_mist, device_update_seen, pm25, co2, humidity, tpf{status, eta_s, confidence, current, samples_used}, alerts, reasons, model{status: fresh\|unavailable\|off, fc, cause}` |
 | `TEST-001-policy-state.json` | The policy's timers and last published fan, reloaded on restart |
 
 These files contain raw sensor readings: keep them local, and don't commit or share them without
@@ -192,13 +202,19 @@ below 700 bytes in the worst case (tested):
 ```
 { "fan": bool, "mist": bool, "aqi_10min": int|null, "aqi_30min": int|null, "calculated_at": <epoch ms>,
   "tpf": { "pm25": {"s": "...", "eta": <s>|null}, "pm10": {...}, "co2": {...} },
-  "alerts": [<=3 of "DEVICE_STALE", "PM_EXCEEDED", "CO2_VENTILATE"], "reason": "<one short string>", "v": "p2c-1" }
+  "alerts": [<=3 of "DEVICE_STALE", "PM_EXCEEDED", "CO2_VENTILATE"],
+  "fc": { "p10_10", "p50_10", "p50_30", "p90_30", "p50_60": int µg/m³|null, "tta_min": int|null } | null,
+  "cause": "<label>" | null, "reason": "<one short string>", "v": "p3a-1" }
 ```
 
 - **`s`** is one of CLEAR, APPROACHING, EXCEEDED or NO_DATA.
 - **`eta`** is given only when `s` is APPROACHING.
 - **Null fields** are dropped by RTDB, so readers treat a missing `aqi_*` or `eta` as null.
 - **What the device reads:** ESP1 reads only `fan` and `mist` (contract §2).
+- **`fc`** (since `p3a-1`): the model's PM2.5 percentiles at 10 / 30 / 60 min (p10 and p90 only where
+  listed) and `tta_min`, minutes until CPCB AQI 100 (PM2.5 60), or null. `fc` is null when there is no
+  fresh model answer. **`cause`**: a named cause (for example `cooking`) only when the model is sure,
+  otherwise null.
 - **`aqi_10min` / `aqi_30min`** are trend estimates on the **Indian AQI (CPCB breakpoints)** of clean
   PM samples (`cpcb-aqi.js`). The app does not display them.
 
@@ -227,3 +243,27 @@ node scripts\backfill-history.js --device TEST-001 --i-approve-history-write
   It prints `backfill done written=N failed=F`. On 2 Dec 2026 it wrote `109` docs (`0` failed).
 - **App reads** need the Firestore rules to allow the signed-in owner (see report §7.4: the deployed
   rules differ from the repo's `firestore.rules`).
+
+## 11. Forecast model (AI sidecar)
+
+- **What:** Dhruv Sharma's PM2.5 forecast (LightGBM quantiles + ONNX blend) and cause models, vendored
+  unchanged in `ai-sidecar/` (`PROVENANCE.md`). `backend/ai-client.js` starts `ai-sidecar/sidecar.py`
+  as a JSON-lines child process. Set-up: `ai-sidecar/README.md` (Python 3.11 venv).
+- **Requests:** at most one in flight and at most one per 60 s, each with the last 180 min of cleaned
+  samples (mist-contaminated and reboot PM sent as null). Timeout 3 s (the process is restarted with
+  backoff). An answer older than 120 s counts as unavailable.
+- **Warm-up:** the model answers only after **20 minutes of recent data** (75% coverage). On start the
+  service reloads recent recordings, so a restart soon after a run can forecast at once; after a gap
+  expect about 14–20 minutes with `fc` null.
+- **How it affects the fan:** only as an extra trigger. A fresh forecast whose p50 PM2.5 at 10 (else
+  30) min is at or above the PM2.5 action level and above the current value counts like one
+  APPROACHING evaluation toward the K = 3 trigger (`decision.js`); while it holds, PM is not calm, so
+  the fan is not released. It never switches the fan by itself, never shortens a hold, never touches
+  mist, and is consulted only after the stale, waiting, warm-up and mist checks. With no fresh answer the service runs on TPF only
+  (reason `model unavailable: TPF only` in `reasons`).
+- **Flags:** `--no-model` runs without the sidecar (exactly the pre-model behaviour); `--no-history`
+  turns off Firestore history.
+- **Evidence so far:** `docs/development/MODEL_EVAL_2DEC.md` (offline, weak, slightly worse than
+  persistence in clean air) and `docs/development/INTEGRATION_RUNS_5DEC.md` (50-min shadow pass,
+  20-min live demo with no pollution event). The model trained on the DALTON dataset (AGPL-3.0,
+  non-commercial research); see `docs/CREDITS.md`.

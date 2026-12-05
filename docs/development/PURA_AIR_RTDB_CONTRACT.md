@@ -90,6 +90,18 @@ Modes in the patent text but **not** in firmware: Balanced, Idle. The ESP2 scree
 - Mist/PM separation (patent claims 7–8) can be partly done server-side in SMART mode: the service controls when
   mist runs, so it can alternate mist windows with PM-sensing windows. It cannot do this in POWER mode.
 
+### 5.1 Forecast payload versions (`v`)
+The device reads only `fan` and `mist`; every other field is for the app and for people. Full payload:
+`docs/development/PREDICTION_SERVICE_RUNBOOK.md` §9.
+
+| `v` | Added | Readers |
+|---|---|---|
+| `p2b-1` / `p2c-1` | `fan`, `mist`, `aqi_10min`, `aqi_30min`, `calculated_at`, `tpf{pm25,pm10,co2}{s,eta}`, `alerts`, `reason` | ESP1 (`fan`, `mist` only); root app Prediction card |
+| `p3a-1` (current) | `fc` {`p10_10`, `p50_10`, `p50_30`, `p90_30`, `p50_60`: PM2.5 µg/m³ integers or null; `tta_min`: minutes to CPCB AQI 100 or null}, or `fc: null` when there is no fresh model answer. `cause`: a named cause (e.g. `"cooking"`) only when the model is sure, else null | New app (`app/`, `BACKEND=rtdb`) forecast and cause views; older readers ignore the new fields |
+
+RTDB drops null fields, so readers treat a missing `fc`, `cause`, `aqi_*` or `eta` as null. The device's
+behaviour is unchanged by `p3a-1`.
+
 ## 6. Production security rules (as shared by the owner, 2 Dec 2026)
 | Path | Read | Write | Notes |
 |---|---|---|---|
