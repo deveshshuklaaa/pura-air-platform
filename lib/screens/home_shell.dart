@@ -1,6 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
+import '../models/device.dart';
+import '../models/legacy_telemetry.dart';
 import '../state/device_state.dart';
 import '../state/profile_state.dart';
 import '../state/theme_state.dart';
@@ -21,12 +26,16 @@ class HomeShell extends ConsumerStatefulWidget {
 }
 
 class _HomeShellState extends ConsumerState<HomeShell> {
-  late final ProviderSubscription _deviceListener;
-  late final ProviderSubscription _authListener;
+  late final ProviderSubscription<AsyncValue<List<Device>>> _deviceListener;
+  late final ProviderSubscription<AsyncValue<User?>> _authListener;
+  late final LegacyPredictionAlertTracker _alertTracker;
 
   @override
   void initState() {
     super.initState();
+    _alertTracker = LegacyPredictionAlertTracker(
+      send: ref.read(legacyAlertSenderProvider),
+    );
     _authListener = ref.listenManual(authStateProvider, (previous, next) {
       next.whenData((user) {
         ref.invalidate(devicesStreamProvider);
@@ -42,10 +51,21 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
     _deviceListener = ref.listenManual(devicesStreamProvider, (previous, next) {
       next.whenData((devices) {
+        for (final d in devices) {
+          if (d.snapshot.isLegacy && d.snapshot.legacyPrediction != null) {
+            unawaited(_alertTracker.process(
+              deviceId: d.deviceId,
+              deviceName: d.name,
+              prediction: d.snapshot.legacyPrediction,
+              now: DateTime.now(),
+            ));
+          }
+        }
         if (devices.isEmpty) return;
         final selected = ref.read(selectedDeviceIdProvider);
         if (selected == null) {
-          ref.read(selectedDeviceIdProvider.notifier).state = devices.first.deviceId;
+          ref.read(selectedDeviceIdProvider.notifier).state =
+              devices.first.deviceId;
         }
       });
     });
@@ -81,7 +101,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             icon: Icon(isDark ? Icons.light_mode : Icons.dark_mode),
             onPressed: () {
               ref.read(themeModeProvider.notifier).state =
-                  themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+                  themeMode == ThemeMode.dark
+                      ? ThemeMode.light
+                      : ThemeMode.dark;
             },
           ),
           IconButton(
@@ -96,15 +118,14 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             Padding(
               padding: const EdgeInsets.only(right: 16, top: 8, bottom: 8),
               child: Chip(
-                label: Text(device.online ? 'Online' : 'Offline'),
-                backgroundColor: device.online
-                    ? Colors.greenAccent.withValues(alpha: 0.15)
-                    : Colors.redAccent.withValues(alpha: 0.15),
+                label: Text(device.statusLabel),
+                backgroundColor:
+                    _statusColor(device).withValues(alpha: 0.15),
                 labelStyle: TextStyle(
-                  color: device.online ? Colors.greenAccent : Colors.redAccent,
+                  color: _statusColor(device),
                 ),
                 side: BorderSide(
-                  color: device.online ? Colors.greenAccent : Colors.redAccent,
+                  color: _statusColor(device),
                 ),
               ),
             ),
@@ -156,3 +177,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     );
   }
 }
+
+/// Legacy "checking" is neither online nor offline. v2 devices are never
+/// checking, so their colours are unchanged.
+Color _statusColor(Device device) => device.checking
+    ? Colors.amberAccent
+    : (device.online ? Colors.greenAccent : Colors.redAccent);

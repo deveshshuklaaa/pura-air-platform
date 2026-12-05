@@ -10,6 +10,14 @@ abstract class DeviceRepository {
     required bool mist,
   });
 
+  /// Legacy (flashed ESP1) devices only: request [mode] (ECO, POWER or SMART)
+  /// by merging `{mode, source: "app", updated_at}` into
+  /// `devices/<id>/controls`. Never used for telemetry v2 devices.
+  Future<void> setLegacyMode({
+    required String deviceId,
+    required String mode,
+  });
+
   Future<bool> validateDeviceId(String deviceId);
 
   Future<void> addDevice({

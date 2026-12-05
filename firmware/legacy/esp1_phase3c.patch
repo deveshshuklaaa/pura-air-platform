@@ -1,0 +1,40 @@
+--- a/sensors.cpp
++++ b/sensors.cpp
+@@ -1,0 +2 @@
++#include "connectivity.h"
+@@ -11,0 +13,5 @@
++
++pura::LegacyMetadata& legacySensorMetadata() {
++    static pura::LegacyMetadata metadata;
++    return metadata;
++}
+@@ -27,0 +34 @@
++    legacySensorMetadata() = pura::LegacyMetadata{};
+@@ -57,0 +65 @@
++    legacySensorMetadata().beginCycle();
+@@ -64,0 +73 @@
++        legacySensorMetadata().scdSuccess(co2, temperature, humidity, uptimeMs());
+@@ -115,0 +125 @@
++            legacySensorMetadata().pmInvalid();
+@@ -124,0 +135 @@
++        legacySensorMetadata().pmSuccess(pm1, pm25, pm10, uptimeMs());
+@@ -138,0 +150 @@
++    legacySensorMetadata().mqSuccess(mq135_raw, uptimeMs());
+--- a/sensors.h
++++ b/sensors.h
+@@ -1,0 +2,2 @@
++#include <legacy_metadata.h>
++pura::LegacyMetadata& legacySensorMetadata();
+--- a/esp1_codebase.ino
++++ b/esp1_codebase.ino
+@@ -0,0 +1,6 @@
++#ifndef PURA_NETWORK_HOST_TEST
++#error "Phase 3C legacy integration is host-only; hardware migration requires review"
++#endif
++#include "network_worker.h"
++extern NetworkWorker phase3cNetwork;
++
+@@ -57,0 +64 @@
++    phase3cNetwork.begin();
+@@ -113,0 +121 @@
++        phase3cNetwork.publish(legacySensorMetadata().snapshot());

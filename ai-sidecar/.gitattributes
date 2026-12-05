@@ -1,0 +1,3 @@
+# Vendored from the source repository byte for byte (see PROVENANCE.md). Never convert line endings.
+pura_ai/** -text
+models/** -text

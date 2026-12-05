@@ -1,0 +1,61 @@
+{
+  "schema": "pura-tpf-profiles-v1",
+  "status": "Thresholds, RH band and mist_enabled are OWNER_SET (2 Dec 2026, source noted per value). Every timing value is a PLACEHOLDER - owner must confirm before tuning.",
+  "notes": [
+    "Units: pm25 and pm10 in ug/m3 as reported by the PMS sensor (uncorrected); co2 in ppm (SCD4x).",
+    "warn is informational (shown to users); action is the level TPF forecasts toward and the level that triggers air treatment.",
+    "PM action levels are the India NAAQS 24-hour limits applied to instantaneous (5 s, smoothed) values. This is a documented simplification: NAAQS limits are 24-hour averages, so the device reacts to short peaks the standard itself would average out.",
+    "mq135 has no absolute thresholds: it is raw, uncalibrated ADC counts compared with its own 24 h rolling baseline (see mq135_experimental). Never interpret it as ppm.",
+    "Hardware context: fan and mist are ON/OFF relays (no speed control); HEPA and carbon filters are passive in the fan path (unverified)."
+  ],
+  "default_profile": "home",
+  "profiles": {
+    "home": {
+      "thresholds_status": "OWNER_SET",
+      "pm25": { "warn": 36, "action": 60, "source": "action: India NAAQS 24-h PM2.5 limit (60 ug/m3) applied to instantaneous values (simplification); warn: owner choice, 60% of action" },
+      "pm10": { "warn": 60, "action": 100, "source": "action: India NAAQS 24-h PM10 limit (100 ug/m3) applied to instantaneous values (simplification); warn: owner choice, 60% of action" },
+      "co2": { "warn": 1000, "action": 1500, "source": "owner decision (2 Dec 2026); ventilation guidance level, not a health limit" }
+    },
+    "classroom": {
+      "thresholds_status": "OWNER_SET",
+      "pm25": { "warn": 36, "action": 60, "source": "copied from home (owner decision 2 Dec 2026)" },
+      "pm10": { "warn": 60, "action": 100, "source": "copied from home (owner decision 2 Dec 2026)" },
+      "co2": { "warn": 1000, "action": 1500, "source": "copied from home (owner decision 2 Dec 2026)" }
+    },
+    "office": {
+      "thresholds_status": "OWNER_SET",
+      "pm25": { "warn": 36, "action": 60, "source": "copied from home (owner decision 2 Dec 2026)" },
+      "pm10": { "warn": 60, "action": 100, "source": "copied from home (owner decision 2 Dec 2026)" },
+      "co2": { "warn": 1000, "action": 1500, "source": "copied from home (owner decision 2 Dec 2026)" }
+    }
+  },
+  "mq135_experimental": {
+    "owner_must_confirm": true,
+    "warn_ratio": 1.5,
+    "action_ratio": 2.0
+  },
+  "decision": {
+    "status": "Timing values PLACEHOLDER - owner must confirm; rh_low, rh_high and mist_enabled OWNER_SET. Used by backend/decision.js, backend/ingest-clean.js and backend/prediction-service.js",
+    "notes": [
+      "Fan and mist are ON/OFF relays. These settings drive the SMART-mode fan/mist booleans written by backend/prediction-service.js (forecast_shadow; forecast only in --live mode).",
+      "A profile may override any key under profiles.<name>.decision with the same {value, status} shape."
+    ],
+    "settings": {
+      "trigger_count": { "value": 3, "status": "PLACEHOLDER", "meaning": "consecutive PM APPROACHING/EXCEEDED evaluations before fan ON" },
+      "release_margin_fraction": { "value": 0.1, "status": "PLACEHOLDER", "meaning": "fan may release only below action * (1 - margin)" },
+      "release_hold_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "calm (below action - margin and not rising, see release_strict_slope) must hold this long before fan OFF" },
+      "min_on_s": { "value": 300, "status": "PLACEHOLDER", "meaning": "minimum fan ON time" },
+      "min_off_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "minimum fan OFF time" },
+      "device_stale_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "no new sensors.counter for longer than this (receipt time), or none since the service attached, = device data stale: fan ON, mist OFF" },
+      "release_strict_slope": { "value": false, "status": "PLACEHOLDER", "meaning": "true = release only with slope <= 0 (literal P1b brief); false also accepts a slight rise that stays below action - margin over release_hold_s" },
+      "mq135_drives_fan": { "value": false, "status": "PLACEHOLDER", "meaning": "MQ135 (experimental, uncalibrated) may switch the fan" },
+      "mist_enabled": { "value": false, "status": "OWNER_SET", "source": "owner decision (2 Dec 2026): mist stays OFF until enabled", "meaning": "false = mist is always OFF (reason: mist disabled)" },
+      "rh_low": { "value": 35, "status": "OWNER_SET", "source": "owner decision (2 Dec 2026)", "meaning": "%RH below which mist may start" },
+      "rh_high": { "value": 60, "status": "OWNER_SET", "source": "owner decision (2 Dec 2026)", "meaning": "%RH at or above which mist is never on" },
+      "mist_max_on_s": { "value": 180, "status": "PLACEHOLDER", "meaning": "longest continuous mist run (F1: 180 s)" },
+      "settle_s": { "value": 120, "status": "PLACEHOLDER", "meaning": "mist settle time; PM is contaminated this long after mist OFF (contract 4.5, not measured)" },
+      "pm_sense_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "mist-free PM sensing time after settling; PM is reported unmeasured (mist) until mist + settle_s + pm_sense_s" },
+      "humidity_max_age_s": { "value": 60, "status": "PLACEHOLDER", "meaning": "humidity older than this counts as missing (no mist)" }
+    }
+  }
+}
