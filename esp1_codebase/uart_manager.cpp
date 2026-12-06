@@ -101,7 +101,7 @@ void handleUARTReceive()
                     continue;   // unknown mode: skip this line, keep reading
                 }
 
-                updateModeInFirebase(deviceState.mode);
+                requestModeUpload();   // device change -> state/mode
                 applyModeOutputs();
             }
             // FAN / MIST from ESP2 are reports of a manual toggle on its

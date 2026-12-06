@@ -12,7 +12,6 @@
 #include "control.h"
 
 FirebaseData fbdo;
-FirebaseData stream;
 
 FirebaseAuth auth;
 FirebaseConfig config;
@@ -59,15 +58,6 @@ void initFirebase()
     else
     {
         Serial.println("Firebase Not Ready");
-    }
-    if (Firebase.beginStream(stream, devicePath + "/controls/mode"))
-    {
-        Serial.println("Control Stream Started");
-    }
-    else
-    {
-        Serial.print("Stream Error : ");
-        Serial.println(stream.errorReason());
     }
 }
 
@@ -128,20 +118,8 @@ bool uploadState()
     );
     json.set("fan", deviceState.fanOn);
     json.set("mist", deviceState.mistOn);
-    switch (deviceState.mode)
-    {
-    case MODE_ECO:
-        json.set("mode", "ECO");
-        break;
-
-    case MODE_POWER:
-        json.set("mode", "POWER");
-        break;
-
-    case MODE_SMART:
-        json.set("mode", "SMART");
-        break;
-    }
+    // "mode" is deliberately NOT sent here: the app writes state/mode,
+    // and this upload runs every few seconds. See firebaseLoop().
     json.set("last_updated", millis());
     return Firebase.updateNode(
         fbdo,
@@ -166,42 +144,48 @@ bool uploadStatus()
         json);
 }
 
-bool updateModeInFirebase(DeviceMode mode)
-{
-    if (!Firebase.ready())
-        return false;
-
-    FirebaseJson json;
-
-    switch (mode)
-    {
-    case MODE_ECO:
-        json.set("mode", "ECO");
-        break;
-
-    case MODE_POWER:
-        json.set("mode", "POWER");
-        break;
-
-    case MODE_SMART:
-        json.set("mode", "SMART");
-        break;
-    }
-
-    json.set("source", "device");
-
-    json.set("updated_at", millis());
-
-    return Firebase.updateNode(
-        fbdo,
-        devicePath + "/controls",
-        json
-    );
-}
-
 void uploadHeartbeat()
 {
     uploadStatus();
+}
+
+// ==================================================
+// Mode sync with the app  (/devices/<id>/state/mode)
+// ==================================================
+//
+// The app writes state/mode. ESP1 reads it every MODE_POLL_INTERVAL
+// and switches mode when it differs from the device's mode.
+// ESP1 writes state/mode ONLY when the mode is changed on the device
+// (ESP2's screen). Until that write succeeds, polled values are
+// ignored so the old cloud value can't undo the local change.
+
+static bool modeUploadPending = false;
+static bool pollSoon = true;
+static unsigned long lastModePoll = 0;
+
+static const char *modeName(DeviceMode mode)
+{
+    switch (mode)
+    {
+    case MODE_ECO:   return "ECO";
+    case MODE_POWER: return "POWER";
+    case MODE_SMART: return "SMART";
+    }
+    return "SMART";
+}
+
+static bool parseMode(const String &text, DeviceMode &out)
+{
+    if (text == "ECO")   { out = MODE_ECO;   return true; }
+    if (text == "POWER") { out = MODE_POWER; return true; }
+    if (text == "SMART") { out = MODE_SMART; return true; }
+    return false;
+}
+
+void requestModeUpload()
+{
+    modeUploadPending = true;
+    pollSoon = true;   // write on the next loop, not in 3 s
 }
 
 void firebaseLoop()
@@ -209,37 +193,66 @@ void firebaseLoop()
     if (!Firebase.ready())
         return;
 
-    if (stream.streamTimeout())
+    unsigned long now = millis();
+    if (!pollSoon && now - lastModePoll < MODE_POLL_INTERVAL)
+        return;
+
+    pollSoon = false;
+    lastModePoll = now;
+
+    String path = devicePath + "/state/mode";
+
+    // 1. A mode chosen on the device goes up first
+    if (modeUploadPending)
     {
-
-        if (!stream.httpConnected())
-            Serial.println("Stream disconnected");
-
+        if (Firebase.setString(fbdo, path, modeName(deviceState.mode)))
+        {
+            modeUploadPending = false;
+            Serial.print("Mode -> Firebase: ");
+            Serial.println(modeName(deviceState.mode));
+        }
+        else
+        {
+            Serial.print("Mode upload failed, will retry: ");
+            Serial.println(fbdo.errorReason());
+        }
         return;
     }
 
-    if (!stream.dataAvailable())
+    // 2. Otherwise check whether the app changed it
+    if (!Firebase.get(fbdo, path))
+    {
+        Serial.print("Mode read failed: ");
+        Serial.println(fbdo.errorReason());
+        return;
+    }
+
+    if (fbdo.dataType() == "null")
+    {
+        // No mode in Firebase yet: publish the device's mode
+        requestModeUpload();
+        return;
+    }
+
+    if (fbdo.dataType() != "string")
         return;
 
-    Serial.print("Stream path: ");
-    Serial.println(stream.dataPath());
+    String cloud = fbdo.stringData();
+    cloud.trim();
 
-    Serial.print("Stream value: ");
-    Serial.println(stream.stringData());
+    DeviceMode mode;
+    if (!parseMode(cloud, mode))
+        return;   // unknown value (e.g. old "IDEAL"/"AUTO"): ignore
 
-    String mode = stream.stringData();
+    if (mode == deviceState.mode)
+        return;   // nothing changed
 
-    if (mode == "ECO")
-        deviceState.mode = MODE_ECO;
-    else if (mode == "POWER")
-        deviceState.mode = MODE_POWER;
-    else if (mode == "SMART")
-        deviceState.mode = MODE_SMART;
-    else
-        return;
+    deviceState.mode = mode;
+    Serial.print("Mode from app: ");
+    Serial.println(cloud);
 
-    sendModePacket(deviceState.mode);
-    applyModeOutputs();
+    sendModePacket(mode);   // update ESP2's screen
+    applyModeOutputs();     // fan / mist for the new mode
 }
 
 // ==================================================

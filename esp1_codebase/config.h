@@ -33,6 +33,7 @@
 #define FIREBASE_UPLOAD_INTERVAL    5000UL
 #define UART_SEND_INTERVAL          5000UL
 #define HEARTBEAT_INTERVAL          30000UL
+#define MODE_POLL_INTERVAL          3000UL   // check the app's state/mode
 //==================================================
 // Reading processing (see processing.cpp)
 //==================================================
