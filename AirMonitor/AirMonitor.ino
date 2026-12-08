@@ -22,5 +22,12 @@ void loop()
 
     handleUART();
 
+    // A fan/mist switch can glitch the screen: re-init it 300 ms later
+    if (relaySwitchedAt && millis() - relaySwitchedAt > 300)
+    {
+        relaySwitchedAt = 0;
+        recoverDisplay();
+    }
+
     refreshDisplay();
 }

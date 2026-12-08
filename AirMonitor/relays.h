@@ -31,3 +31,6 @@ void mistOff();
 void toggleMist();
 
 #endif
+
+// millis() of the last relay change, 0 when the screen is up to date
+extern unsigned long relaySwitchedAt;

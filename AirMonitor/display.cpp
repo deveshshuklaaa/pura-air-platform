@@ -57,6 +57,15 @@ static bool isDetailScreen(Screen s)
 
 // ======================================
 
+// Re-initialise the TFT and redraw the current screen (after a power glitch)
+void recoverDisplay()
+{
+    tft.init();
+    tft.setRotation(3);
+    tft.fillScreen(TFT_BLACK);
+    showScreen(currentScreen);
+}
+
 void initDisplay()
 {
     tft.init();

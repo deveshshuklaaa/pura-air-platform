@@ -26,6 +26,7 @@ enum Screen
 // ===============================
 
 void initDisplay();
+void recoverDisplay();
 
 void showScreen(Screen screen);
 void showHomeScreen();
