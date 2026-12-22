@@ -8,7 +8,7 @@ Real device (local server + real AI, readings from the device's Firebase Realtim
 
 Nothing about the real device is stored in this repo: the key file path, database URL and device id are
 arguments (or env FIREBASE_CREDENTIALS_PATH / FIREBASE_DATABASE_URL / PURA_REAL_DEVICE_ID). Only the device's
-`controls` and `forecast` nodes are written to Firebase. Its data lives in a separate local file (server/pura_air_real.db).
+`state/mode` and `forecast` nodes are written to Firebase. Do not run backend/prediction-service.js at the same time. Its data lives in a separate local file (server/pura_air_real.db).
 
 Secrets are random, made on first run, and kept in server/.env (git-ignored).
 Simulated rooms are marked as simulators everywhere in the app.
@@ -168,7 +168,13 @@ def real(key_file: str, database_url: str, device_id: str, name: str, room: str,
             time.sleep(2)
         print("the server stopped, see server/server_real.log")
     except KeyboardInterrupt:
-        pass
+        # Ctrl+C reaches the server too. Let it write fan and mist off first: on Windows terminate() kills it at once.
+        print("Stopping. In Smart and Manual the fan and mist go off; in Eco and Power the purifier carries on by itself.", flush=True)
+        for p in procs:
+            try:
+                p.wait(20)
+            except subprocess.TimeoutExpired:
+                print("The server did not stop in time. Set the purifier to ECO on its own screen.", flush=True)
     finally:
         for p in procs:
             p.terminate()

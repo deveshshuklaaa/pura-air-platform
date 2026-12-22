@@ -28,15 +28,17 @@ A device is "online" if it was seen in the last 120 seconds.
 
 Real hardware is an ESP32 pair with a PMS7003 (PM), SCD40 (CO2, temperature, humidity) and MQ135 (raw gas). It writes to the Firebase Realtime Database, not to the server.
 
-In firebase mode with `FIREBASE_DATABASE_URL` set, `RtdbBridge` (`services/rtdb_bridge.py`) polls `devices/{id}` every 5 seconds:
+With `FIREBASE_DATABASE_URL` set (firebase mode, or `run.py --real` with the local store), `RtdbBridge` (`services/rtdb_bridge.py`) polls `devices/{id}` every 5 seconds:
 
 - It uses a change in `counter` as proof of life. The device `timestamp` is time since boot, so the bridge uses server time. `status.online` is not trusted.
 - It maps readings into the same ingest service as HTTP.
 - It writes `state/mode` (shared with the device both ways) and a `forecast` node that the device reads in SMART mode.
 - MANUAL from the app is sent as mode SMART with the user's fan and mist in the forecast node, because the firmware has no MANUAL.
 - A mode change on the device screen is read back as `updated_by: device`.
+- It keeps mist off in SMART and MANUAL unless `ALLOW_MIST=true`, and then limits it to 3 minutes at a time. The firmware has no staleness check, so mist left on by a crash would stay on.
+- It leaves the `forecast` node alone while another program is keeping it fresh, so two services never fight over the relays.
 
-In local mode the server uses `NullBridge`. The bridge has been tested with fakes only. No real device has been connected.
+Without a database URL the server uses `NullBridge`. The bridge has been tested with fakes only. No real device has been connected.
 
 ## Why SQLite now, Firestore later
 
@@ -70,7 +72,7 @@ SMART mode, `decide()` in `runtime.py`. Fan and mist are on/off relays.
 2. Fan also starts early if the forecast (10 or 30 min) is at least 40 and the trend is rising.
 3. Once on, the fan stays on until PM2.5 is at most 20 and the forecast is at most 25 (hysteresis).
 4. Minimum run time is 10 minutes and minimum off time is 3 minutes, so relays do not chatter. These do not apply when PM2.5 is 60 or more.
-5. Mist is allowed only if PM2.5 is under 45 (mist droplets read as particles). It turns on below 40% humidity and off above 50%.
+5. With a real device, mist stays off unless `ALLOW_MIST=true`. Where mist is allowed, it runs only if PM2.5 is under 45 (mist droplets read as particles). It turns on below 40% humidity and off above 50%.
 6. No PM reading: fan on, mist off.
 7. The result carries a short `reason` that the app shows.
 

@@ -200,7 +200,15 @@ class DeviceService:
         async with self.svc.locks.hold(device_id):
             rec = await self.svc.io(self.svc.store.get_device, device_id)
             prev = rec.controls if rec else {}
-            controls = build_controls(body.mode, prev, body.fan, body.mist, self.svc.clock(), "user")
+            controls = build_controls(
+                body.mode,
+                prev,
+                body.fan,
+                body.mist,
+                self.svc.clock(),
+                "user",
+                allow_mist=self.svc.bridge.mist_allowed,
+            )
             await self.svc.io(self.svc.store.set_controls, device_id, controls)
         await self.svc.bridge.push(device_id)
         return controls

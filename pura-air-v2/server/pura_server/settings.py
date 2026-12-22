@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     firebase_database_url: str | None = None  # Realtime Database, enables the hardware bridge
     # How often the bridge reads the device (it writes every 5 s). Lower = fresher readings, more RTDB reads.
     bridge_poll_s: float = Field(default=2.0, ge=0.5, le=60)
+    # Real devices behind the bridge: let SMART and MANUAL switch mist on. Off by default, because the firmware
+    # has no staleness check: if this server dies while mist is on, it stays on.
+    allow_mist: bool = False
     use_mock_ai: bool = False
     models_dir: str = str(_REPO_ROOT / "ai" / "models")
     cors_origins: str = ""

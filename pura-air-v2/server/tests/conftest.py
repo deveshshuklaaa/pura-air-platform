@@ -95,6 +95,13 @@ class Env:
         )
 
 
+@pytest.fixture(autouse=True)
+def no_real_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never use the developer's own Firebase settings: a test must not reach a real purifier."""
+    for name in ("FIREBASE_DATABASE_URL", "FIREBASE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS", "ALLOW_MIST"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def auth_a() -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKEN_A}"}

@@ -81,6 +81,20 @@ On an Android emulator the default `API_URL` (`http://10.0.2.2:8000`) works with
 
 Needs your own Firebase project. Follow [firebase/SETUP.md](firebase/SETUP.md). Real devices also need [firebase/FIRMWARE_CHANGE.md](firebase/FIRMWARE_CHANGE.md).
 
+### 4. A real purifier (local server)
+
+```
+server\.venv\Scripts\python tools\local\run.py --real --key-file <key.json> --database-url <url> --device-id <id>
+```
+
+Read this first. The purifier has no staleness check: in Smart it keeps doing the last thing written to `devices/<id>/forecast`.
+
+- **Run only one service that controls the purifier.** This server and `backend/prediction-service.js` (in the repository root) both write `devices/<id>/forecast`. Never run both for the same purifier. As a safety net, this server does not write fan or mist while another program has updated that node in the last 90 seconds, and logs a warning. `prediction-service.js` has no such check, so if you start it second it takes over.
+- **Mist is off in Smart and Manual.** `ALLOW_MIST=true` in `server/.env` turns it on, for at most 3 minutes at a time with 3 minutes of rest. Leave it off until the firmware ignores an old forecast: if the server crashes or the laptop sleeps while mist is on, the purifier keeps misting.
+- **Power always runs the mist.** The purifier does that itself, and this setting does not change it.
+- **Stop with Ctrl+C** and wait for it to finish. In Smart and Manual the server then switches the fan and mist off. In Eco and Power the purifier runs its own relays and carries on, so Power keeps misting. Closing the window or a crash leaves the last values in place. If that happens, set the purifier to Eco on its own screen.
+- **Do not deploy `firebase/database.rules.json` yet.** It would cut off the current firmware. See [firebase/SETUP.md](firebase/SETUP.md).
+
 ## Tests
 
 ```

@@ -23,9 +23,11 @@ def build_controls(
     now: Any,
     updated_by: str,
     reason: str | None = None,
+    allow_mist: bool = True,
 ) -> dict[str, Any]:
     """ECO = fan only, POWER = both, SMART keeps the current relays until the engine decides,
-    MANUAL = the caller's fan and mist (both required)."""
+    MANUAL = the caller's fan and mist (both required). allow_mist=False keeps mist off in SMART and MANUAL;
+    POWER is run by the device itself."""
     if mode == "ECO":
         f, m = True, False
     elif mode == "POWER":
@@ -36,6 +38,10 @@ def build_controls(
         f, m = fan, mist
     else:
         f, m = bool(prev.get("fan")), bool(prev.get("mist"))
+    if m and mode in ("SMART", "MANUAL") and not allow_mist:
+        m = False
+        if mode == "MANUAL":
+            reason = reason or "Set by you. Mist is turned off on this server"
     return {
         "mode": mode,
         "fan": f,

@@ -34,6 +34,8 @@ devices/{id}/state (same + fan,mist,mode), devices/{id}/status {online,lastSeen,
 `timestamp`, `lastSeen`, `last_updated` are millis() since boot, NOT epoch: the bridge uses server time, and uses `counter` change (reset allowed) as proof of life. status.online is never trusted.
 The mode is shared both ways at devices/{id}/state/mode (ECO|POWER|SMART). The bridge writes it when the app changes the mode; the device polls it every 3 s and switches. A change on the device's screen is written there by the device, and the bridge adopts it (updated_by "device"). In SMART the device reads devices/{id}/forecast {fan,mist,...} every 5 s.
 MANUAL from the app = bridge writes state/mode "SMART" and puts the user's fan/mist in the forecast node (written before the mode).
+Mist: with the bridge running, SMART and MANUAL keep mist off unless ALLOW_MIST=true (then at most 3 min at a time, 3 min rest; during the rest `controls.mist` stays true and `reported.mist` shows the relay). PUT controls MANUAL with mist true replies mist false and says why in `reason`. POWER is run by the device and always mists.
+One writer: forecast carries "writer":"pura-air-v2". The bridge does not write forecast while a node without that tag has a calculated_at within 90 s.
 Bridge maps readings into the same service as HTTP ingest. Local interface `DeviceBridge` with RtdbBridge and NullBridge.
 
 ## Snapshot (the core object)

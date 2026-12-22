@@ -123,7 +123,7 @@ def create_app(
     ingest_service = IngestService(svc, events)
     if bridge is None:
         # The hardware bridge runs whenever a Realtime Database is configured. In sqlite mode this lets a
-        # local server drive a real device: only devices/{id}/controls and /forecast are written to Firebase.
+        # local server drive a real device: only devices/{id}/state/mode and /forecast are written to Firebase.
         if settings.firebase_database_url:
             init_firebase(settings)
             bridge = RtdbBridge(svc, ingest_service, FirebaseRtdb())

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import time
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -153,8 +155,8 @@ def test_bad_optional_fields_dropped_bad_pm_rejected(make_env: Any, auth_a: dict
     assert reading_from_sensors({"pm25": 5, "pm10": 7, "counter": True}) is not None
 
 
-def test_mode_mapping_pushed_to_device(make_env: Any, auth_a: dict[str, str]) -> None:
-    env, bridge, rt, dev = make(make_env, auth_a)
+def test_mode_mapping_pushed_to_device(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
     url = f"/api/v1/devices/{dev.id}/controls"
     put = lambda body: env.client.put(url, json=body, headers=auth_a)  # noqa: E731
     node = lambda: rt.tree["devices"]["PA-RT1"]  # noqa: E731
@@ -270,8 +272,6 @@ def test_bridge_loop_starts_with_app_and_null_in_local_mode(tmp_path: Any, make_
     app = create_app(s, store=store, bridge=Counting(), start_background=True)
     with TestClient(app) as c:
         assert c.get("/health").status_code == 200
-        import time
-
         time.sleep(0.2)
     assert called
 
@@ -380,8 +380,8 @@ def test_another_app_changing_the_mode_is_followed_not_fought(make_env: Any, aut
     assert not [w for w in rt.writes[writes:] if w[0].endswith("/state")]
 
 
-def test_close_leaves_relays_off(make_env: Any, auth_a: dict[str, str]) -> None:
-    env, bridge, rt, dev = make(make_env, auth_a)
+def test_close_leaves_relays_off(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
     env.client.put(
         f"/api/v1/devices/{dev.id}/controls", json={"mode": "MANUAL", "fan": True, "mist": True}, headers=auth_a
     )
@@ -389,3 +389,184 @@ def test_close_leaves_relays_off(make_env: Any, auth_a: dict[str, str]) -> None:
     env.client.portal.call(bridge.close)  # type: ignore[union-attr]
     fc = rt.tree["devices"]["PA-RT1"]["forecast"]
     assert fc["fan"] is False and fc["mist"] is False
+
+
+# ------------------------------------------------------------ mist limits and single writer
+def mist_env(make_env: Any, tmp_path: Any, auth: dict[str, str]) -> tuple[Env, RtdbBridge, FakeRtdb, Any]:
+    return make(lambda: make_env(settings=make_settings(tmp_path, allow_mist=True)), auth)
+
+
+def put_manual(env: Env, dev: Any, auth: dict[str, str], fan: bool, mist: bool) -> dict[str, Any]:
+    r = env.client.put(
+        f"/api/v1/devices/{dev.id}/controls", json={"mode": "MANUAL", "fan": fan, "mist": mist}, headers=auth
+    )
+    assert r.status_code == 200
+    body: dict[str, Any] = r.json()
+    return body
+
+
+def test_mist_is_off_by_default_in_manual(make_env: Any, auth_a: dict[str, str]) -> None:
+    env, _, rt, dev = make(make_env, auth_a)
+    c = put_manual(env, dev, auth_a, True, True)
+    assert c["fan"] is True and c["mist"] is False and "Mist is turned off" in c["reason"]
+    assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False
+
+
+def test_mist_is_off_by_default_in_smart(make_env: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, _ = make(make_env, auth_a)
+    for c in range(1, 5):  # the mock engine asks for mist above AQI 200
+        rt.device_writes_sensors("PA-RT1", c, pm25=200.0, pm10=300.0)
+        poll(env, bridge)
+    fc = rt.tree["devices"]["PA-RT1"]["forecast"]
+    assert fc["fan"] is True and fc["mist"] is False
+    assert snap(env, auth_a)["controls"]["mist"] is False
+
+
+def test_real_rules_do_not_mention_mist_when_it_is_off(
+    make_env: Any, auth_a: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ai"))
+    from pura_ai import runtime
+
+    class Rules:
+        def assess(self, *a: Any, **k: Any) -> dict[str, Any]:
+            raise RuntimeError("not needed")
+
+        def decide(self, parts: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+            out: dict[str, Any] = runtime.decide(parts, previous)
+            return out
+
+    dry = {"reading": {"pm25": 10.0, "pm10": 20.0, "humidity_pct": 20.0}, "aqi": None, "forecast": None, "cause": None}
+    assert Rules().decide(dry, {})["mist"] is True  # the rules alone would mist this air
+    env, bridge, rt, _ = make(lambda: make_env(engine=Rules()), auth_a)
+    for c in range(1, 5):
+        rt.device_writes_sensors("PA-RT1", c, pm25=10.0, pm10=20.0, humidity=20.0)
+        poll(env, bridge)
+    fc = rt.tree["devices"]["PA-RT1"]["forecast"]
+    assert fc["mist"] is False and "ist is on" not in fc["reason"]
+
+
+def test_mist_stops_after_the_limit_even_without_readings(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
+    put_manual(env, dev, auth_a, True, True)
+    fc = lambda: rt.tree["devices"]["PA-RT1"]["forecast"]  # noqa: E731
+    assert fc()["mist"] is True
+    env.clock.advance(seconds=170)
+    poll(env, bridge)
+    assert fc()["mist"] is True  # 175 s
+    rt.fail_update = True
+    poll(env, bridge)  # 180 s, but the write fails
+    assert fc()["mist"] is True
+    rt.fail_update = False
+    poll(env, bridge)  # tried again
+    assert fc()["mist"] is False and fc()["fan"] is True
+    put_manual(env, dev, auth_a, True, True)
+    assert fc()["mist"] is False  # resting
+    env.clock.advance(seconds=181)
+    put_manual(env, dev, auth_a, True, True)
+    assert fc()["mist"] is True
+
+
+def test_leaving_smart_clears_mist_in_the_forecast(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, _, rt, dev = mist_env(make_env, tmp_path, auth_a)
+    for mode in ("ECO", "POWER"):
+        put_manual(env, dev, auth_a, True, True)
+        assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is True
+        env.client.put(f"/api/v1/devices/{dev.id}/controls", json={"mode": mode}, headers=auth_a)
+        assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False
+        assert rt.tree["devices"]["PA-RT1"]["state"]["mode"] == mode
+        env.clock.advance(seconds=200)
+
+
+def test_forecast_is_left_alone_while_another_program_writes_it(make_env: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = make(make_env, auth_a)
+    put_manual(env, dev, auth_a, True, False)
+    node = rt.tree["devices"]["PA-RT1"]
+    assert node["forecast"]["writer"] == "pura-air-v2"
+    now_ms = lambda: int(env.clock().timestamp() * 1000)  # noqa: E731
+    other = {"fan": False, "mist": False, "reason": "other", "v": "p3a-1", "calculated_at": now_ms()}
+    node["forecast"] = dict(other)  # prediction-service.js replaces the whole node
+    env.clock.advance(seconds=60)
+    put_manual(env, dev, auth_a, True, False)
+    assert node["forecast"] == other
+    env.client.portal.call(bridge.close)  # type: ignore[union-attr]
+    assert node["forecast"] == other  # stopping this server does not touch it either
+    env.clock.advance(seconds=31)
+    put_manual(env, dev, auth_a, True, False)
+    assert node["forecast"]["fan"] is True and node["forecast"]["writer"] == "pura-air-v2"
+
+
+def slow_mist_on(rt: FakeRtdb) -> None:
+    """From now on a write that switches mist on takes 0.4 s to land."""
+    real = rt.update
+
+    def update(path: str, values: dict[str, Any]) -> None:
+        if values.get("mist"):
+            time.sleep(0.4)
+        real(path, values)
+
+    rt.update = update  # type: ignore[method-assign]
+
+
+def test_a_slow_mist_on_never_lands_after_mist_off(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
+    put_manual(env, dev, auth_a, True, True)
+    slow_mist_on(rt)
+    slow = env.client.portal.start_task_soon(bridge.push, "PA-RT1")  # type: ignore[union-attr]
+    time.sleep(0.1)
+    put_manual(env, dev, auth_a, True, False)
+    slow.result()
+    assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False
+
+
+def test_close_waits_for_a_write_in_flight(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
+    put_manual(env, dev, auth_a, True, True)
+    slow_mist_on(rt)
+    slow = env.client.portal.start_task_soon(bridge.push, "PA-RT1")  # type: ignore[union-attr]
+    time.sleep(0.1)
+    slow.cancel()  # as the server does with its poll loop on shutdown
+    env.client.portal.call(bridge.close)  # type: ignore[union-attr]
+    time.sleep(0.5)
+    assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False
+
+
+def test_close_switches_off_when_reads_fail_and_retries(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, dev = mist_env(make_env, tmp_path, auth_a)
+    put_manual(env, dev, auth_a, True, True)
+    rt.fail_get.add("devices/PA-RT1/forecast")
+    real, failed = rt.update, []
+
+    def fail_once(path: str, values: dict[str, Any]) -> None:
+        if not failed:
+            failed.append(path)
+            raise OSError("rtdb down")
+        real(path, values)
+
+    rt.update = fail_once  # type: ignore[method-assign]
+    env.client.portal.call(bridge.close)  # type: ignore[union-attr]
+    fc = rt.tree["devices"]["PA-RT1"]["forecast"]
+    assert failed and fc["fan"] is False and fc["mist"] is False
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_mist_left_on_by_a_crash_is_switched_off(
+    make_env: Any, tmp_path: Any, auth_a: dict[str, str], allowed: bool
+) -> None:
+    env, bridge, rt, _ = make(lambda: make_env(settings=make_settings(tmp_path, allow_mist=allowed)), auth_a)
+    # what an earlier run left behind; the device sits in ECO and sends nothing new
+    rt.tree["devices"] = {"PA-RT1": {"state": {"mode": "ECO"}, "forecast": {"mist": True, "writer": "pura-air-v2"}}}
+    for _ in range(3):
+        poll(env, bridge)
+    env.clock.advance(seconds=180 if allowed else 0)
+    poll(env, bridge)
+    assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False
+    assert rt.tree["devices"]["PA-RT1"]["state"]["mode"] == "ECO"
+
+
+def test_close_switches_off_mist_left_on_by_a_crash(make_env: Any, tmp_path: Any, auth_a: dict[str, str]) -> None:
+    env, bridge, rt, _ = mist_env(make_env, tmp_path, auth_a)
+    rt.tree["devices"] = {"PA-RT1": {"state": {"mode": "SMART"}, "forecast": {"mist": True, "writer": "pura-air-v2"}}}
+    poll(env, bridge)
+    env.client.portal.call(bridge.close)  # type: ignore[union-attr]
+    assert rt.tree["devices"]["PA-RT1"]["forecast"]["mist"] is False

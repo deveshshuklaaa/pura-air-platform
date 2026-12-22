@@ -6,6 +6,11 @@ Mode (both ways)           devices/{id}/state/mode (ECO|POWER|SMART). The device
                            a change on the device's own screen is written there too. It is the one shared mode.
 Device reads in SMART      devices/{id}/forecast {fan, mist} (polled every 5 s)
 
+Safety, because the firmware has no staleness check and keeps the last forecast it read:
+- mist stays off in SMART and MANUAL unless ALLOW_MIST=true, and is then limited to MIST_MAX_ON at a time;
+- forecast has one writer at a time. If another program (backend/prediction-service.js) is refreshing the node,
+  this bridge leaves it alone until that program has been silent for OTHER_WRITER_S.
+
 Rules: `timestamp` is millis() since boot, so readings get server time. A change of `counter` (any change,
 including a reset after reboot) is the proof of life. The first observation after a server start is only a
 baseline. status.online is never trusted.
@@ -14,19 +19,25 @@ baseline. status.online is never trusted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
 from pura_server.models import ReadingIn
-from pura_server.services.container import Services
+from pura_server.services.container import KeyedLocks, Services
 from pura_server.services.ingest import IngestService
 from pura_server.timeutil import iso, to_ms
 
 log = logging.getLogger("pura.bridge")
 _UNSET = object()
 _DEVICE_MODES = ("ECO", "POWER", "SMART")
+WRITER = "pura-air-v2"  # forecast/writer: marks the node as ours
+OTHER_WRITER_S = 90  # prediction-service.js refreshes the node at least every 25 s
+MIST_MAX_ON = timedelta(minutes=3)
+MIST_REST = timedelta(minutes=3)  # the PM sensor needs about 2 min to settle after mist
 _FIELD_MAP = {
     "pm25": "pm25",
     "pm10": "pm10",
@@ -90,7 +101,15 @@ class RtdbBridge:
         self._mode_written: dict[str, str] = {}  # last state/mode we wrote or adopted, per device
         self._mode_gen: dict[str, int] = {}  # bumped around each of our mode writes (poll race guard)
         self._forecast_written: set[str] = set()
+        self._locks = KeyedLocks()  # one write sequence per device at a time, so an old value never lands last
+        self._inflight: set[asyncio.Task[Any]] = set()
+        self._mist_since: dict[str, datetime] = {}
+        self._mist_rest_until: dict[str, datetime] = {}
         self._reported: dict[str, dict[str, Any]] = {}
+
+    @property
+    def mist_allowed(self) -> bool:
+        return self.svc.settings.allow_mist
 
     def reported(self, device_id: str) -> dict[str, Any] | None:
         return self._reported.get(device_id)
@@ -112,7 +131,11 @@ class RtdbBridge:
         }
 
     async def _rtdb(self, fn: Any, *args: Any) -> Any:
-        return await asyncio.to_thread(fn, *args)
+        # Cancelling the caller does not stop the thread, so close() waits for the calls still in _inflight.
+        call = asyncio.create_task(asyncio.to_thread(fn, *args))
+        self._inflight.add(call)
+        call.add_done_callback(self._inflight.discard)
+        return await asyncio.shield(call)
 
     # ------------------------------------------------------------ device -> server
     async def poll_once(self) -> int:
@@ -120,6 +143,8 @@ class RtdbBridge:
         n = 0
         for device_id in ids:
             try:
+                if self._mist_overdue(device_id):
+                    await self.push(device_id)  # also when no readings arrive, and again if a write failed
                 n += await self._poll_device(device_id)
             except Exception as exc:
                 log.warning("bridge poll failed", extra={"device_id": device_id, "error": type(exc).__name__})
@@ -130,6 +155,11 @@ class RtdbBridge:
         node = await self._rtdb(self.rtdb.get, f"devices/{device_id}")
         if not isinstance(node, dict):
             return 0
+        sent = node.get("forecast") if device_id not in self._forecast_written else None
+        if isinstance(sent, dict) and sent.get("writer") == WRITER and sent.get("mist") is True:
+            # Left on by an earlier run that crashed: limit it, and switch it off on close().
+            self._mist_since.setdefault(device_id, self.svc.clock())
+            self._forecast_written.add(device_id)
         state = node.get("state")
         mode = state.get("mode") if isinstance(state, dict) else None
         if (
@@ -161,7 +191,8 @@ class RtdbBridge:
     # ------------------------------------------------------------ server -> device
     async def push(self, device_id: str) -> None:
         try:
-            await self._push(device_id)
+            async with self._locks.hold(device_id):
+                await self._push(device_id)
         except Exception as exc:
             log.warning("bridge push failed", extra={"device_id": device_id, "error": type(exc).__name__})
 
@@ -173,10 +204,23 @@ class RtdbBridge:
         mode_out = _mode_out(c["mode"])
         # In SMART the firmware drives the relays from forecast/fan and forecast/mist (polled every 5 s), so write
         # those first: the moment the device enters SMART it already finds the right values.
-        if mode_out == "SMART":
-            live = await self.svc.io(self.svc.store.get_live, device_id) or {}
-            await self._rtdb(self.rtdb.update, f"devices/{device_id}/forecast", self._forecast_node(c, live))
-            self._forecast_written.add(device_id)
+        # Leaving SMART with mist on also writes, so no old "mist on" waits there for the next SMART.
+        if mode_out == "SMART" or device_id in self._mist_since:
+            if await self._other_writer(device_id):
+                self._forecast_written.discard(device_id)
+                self._mist_since.pop(device_id, None)
+                log.warning(
+                    "another program is writing this forecast: fan and mist not sent", extra={"device_id": device_id}
+                )
+            else:
+                live = await self.svc.io(self.svc.store.get_live, device_id) or {}
+                node = self._forecast_node(c, live)
+                node["mist"] = mode_out == "SMART" and node["mist"] and self._may_mist(device_id)
+                self._forecast_written.add(device_id)  # before the write: close() must cover one cut short
+                await self._rtdb(self.rtdb.update, f"devices/{device_id}/forecast", node)
+                if not node["mist"] and device_id in self._mist_since:
+                    del self._mist_since[device_id]
+                    self._mist_rest_until[device_id] = self.svc.clock() + MIST_REST
         if self._mode_written.get(device_id) != mode_out:
             # The firmware polls state/mode every 3 s and switches to it (ESP1 "sync mode with app via state/mode").
             self._bump(device_id)
@@ -185,6 +229,26 @@ class RtdbBridge:
                 self._mode_written[device_id] = mode_out
             finally:
                 self._bump(device_id)
+
+    async def _other_writer(self, device_id: str) -> bool:
+        """True while a program other than this server keeps the forecast node fresh."""
+        node = await self._rtdb(self.rtdb.get, f"devices/{device_id}/forecast")
+        if not isinstance(node, dict) or node.get("writer") == WRITER:
+            return False
+        at = node.get("calculated_at")
+        return isinstance(at, (int, float)) and abs(to_ms(self.svc.clock()) - at) < OTHER_WRITER_S * 1000
+
+    def _may_mist(self, device_id: str) -> bool:
+        """Last gate before the hardware: allowed at all, not resting, and not on for longer than MIST_MAX_ON."""
+        now = self.svc.clock()
+        if not self.mist_allowed or now < self._mist_rest_until.get(device_id, now):
+            return False
+        self._mist_since.setdefault(device_id, now)
+        return not self._mist_overdue(device_id)
+
+    def _mist_overdue(self, device_id: str) -> bool:
+        since = self._mist_since.get(device_id)
+        return since is not None and (not self.mist_allowed or self.svc.clock() - since >= MIST_MAX_ON)
 
     def _bump(self, device_id: str) -> None:
         self._mode_gen[device_id] = self._mode_gen.get(device_id, 0) + 1
@@ -197,6 +261,7 @@ class RtdbBridge:
             "calculated_at": to_ms(self.svc.clock()),
             "reason": (c.get("reason") or "")[:120],
             "v": "p3a-1",
+            "writer": WRITER,
         }
         fc = live.get("forecast") or {}
         pts = {p["horizon_min"]: p for p in (fc.get("points") or [])}
@@ -234,12 +299,24 @@ class RtdbBridge:
     async def close(self) -> None:
         """Fail safe on shutdown (RTDB contract 5): the firmware has no staleness check, so leave fan and mist off
         rather than a stale decision that could keep the mist running."""
+        if self._inflight:
+            await asyncio.wait(set(self._inflight), timeout=5)  # a late "on" must not land after our "off"
         for device_id in list(self._forecast_written):
-            try:
-                await self._rtdb(
-                    self.rtdb.update,
-                    f"devices/{device_id}/forecast",
-                    {"fan": False, "mist": False, "calculated_at": to_ms(self.svc.clock()), "reason": "server stopped"},
-                )
-            except Exception as exc:
-                log.warning("bridge close failed", extra={"device_id": device_id, "error": type(exc).__name__})
+            async with self._locks.hold(device_id):
+                for _ in range(2):  # one retry: nothing else will switch the relays off
+                    try:
+                        await self._write_off(device_id)
+                        break
+                    except Exception as exc:
+                        log.warning("bridge close failed", extra={"device_id": device_id, "error": type(exc).__name__})
+
+    async def _write_off(self, device_id: str) -> None:
+        other = False
+        with contextlib.suppress(Exception):  # cannot tell: switching off is the safe choice
+            other = await self._other_writer(device_id)
+        if not other:
+            await self._rtdb(
+                self.rtdb.update,
+                f"devices/{device_id}/forecast",
+                {"fan": False, "mist": False, "calculated_at": to_ms(self.svc.clock()), "reason": "server stopped"},
+            )

@@ -6,6 +6,10 @@ from typing import Any, Protocol
 
 
 class DeviceBridge(Protocol):
+    @property
+    def mist_allowed(self) -> bool:
+        """False when SMART and MANUAL must never switch mist on."""
+
     async def push(self, device_id: str) -> None:
         """Write the device's current controls (and forecast hint) to the hardware channel. Best effort."""
 
@@ -20,6 +24,8 @@ class DeviceBridge(Protocol):
 
 
 class NullBridge:
+    mist_allowed = True
+
     async def push(self, device_id: str) -> None:
         return None
 

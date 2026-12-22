@@ -191,9 +191,14 @@ class IngestService:
         self, rec: DeviceRec, parts: dict[str, Any], now: datetime, pending: list[tuple[str, dict[str, Any]]]
     ) -> dict[str, Any]:
         prev = rec.controls
+        allow_mist = self.svc.bridge.mist_allowed
+        if not allow_mist:
+            # The rules switch mist on from humidity. Without it they keep mist off and do not mention it.
+            parts = {**parts, "reading": {**parts["reading"], "humidity_pct": None}}
         decision = await self.svc.ai.decide(parts, prev)
         if decision is None:
             return prev
+        decision["mist"] = decision["mist"] and allow_mist
         if decision["fan"] == prev["fan"] and decision["mist"] == prev["mist"]:
             # Same outputs: keep the time of the last real change, but never show an old reason.
             if decision["reason"] and decision["reason"] != prev.get("reason"):
@@ -222,7 +227,16 @@ class IngestService:
             rec = await self.svc.io(self.svc.store.get_device, device_id)
             if rec is None or mode not in ("SMART", "ECO", "POWER"):
                 return False
-            new = build_controls(mode, rec.controls, None, None, now, "device", "Changed on the device")
+            new = build_controls(
+                mode,
+                rec.controls,
+                None,
+                None,
+                now,
+                "device",
+                "Changed on the device",
+                allow_mist=self.svc.bridge.mist_allowed,
+            )
             same = all(new[k] == rec.controls.get(k) for k in ("mode", "fan", "mist"))
             if same:
                 return False

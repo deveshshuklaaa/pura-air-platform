@@ -23,7 +23,9 @@ Single worker only: rate limits and per-device ordering locks are in-process.
 ## Hardware bridge (CONTRACT v2.0)
 In firebase mode with `FIREBASE_DATABASE_URL` set, `RtdbBridge` polls `devices/{id}` every 5 s (counter change = proof of life,
 server time for readings), writes `state/mode` and the SMART `forecast` node, and applies device-screen mode changes read from `state/mode`.
-Local mode uses `NullBridge`. Modes: SMART (engine.decide), ECO (fan), POWER (fan+mist), MANUAL (user relays).
+The bridge never writes `forecast` while another program (`backend/prediction-service.js`) keeps it fresh, and keeps mist off in SMART
+and MANUAL unless `ALLOW_MIST=true` (then 3 min on, 3 min rest). See "A real purifier" in the main README.
+Without a database URL the server uses `NullBridge`. Modes: SMART (engine.decide), ECO (fan), POWER (fan+mist), MANUAL (user relays).
 Note: SQLite migration 1 was edited in place for v2.0; delete any older local `pura_air.db`.
 
 ## AI
