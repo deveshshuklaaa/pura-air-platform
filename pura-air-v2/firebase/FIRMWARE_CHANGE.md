@@ -4,6 +4,9 @@ The new database rules block anonymous sign-in on purpose. Today the firmware ca
 `Firebase.signUp` with an empty email, which makes an anonymous user. That will now fail
 with permission denied. Each device must sign in with its OWN email and password account.
 
+**Order matters:** accounts first, then the firmware, then the rules. Deploying `database.rules.json` before
+every device is flashed cuts those devices off from the database.
+
 ## What you do once per device
 1. In Firebase Authentication, create a user for the device (for example `pa-001@devices.yourdomain.example`) with a long random password.
 2. Copy that user's UID.

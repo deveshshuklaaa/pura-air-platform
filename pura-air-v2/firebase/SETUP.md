@@ -37,7 +37,8 @@ The free Spark plan is enough. Never share your service account key or commit it
    To keep it for later windows: `setx FIREBASE_CREDENTIALS_PATH "C:\Users\you\secrets\pura-air-key.json"`
 4. Run the server with `STORE=firestore`.
 
-## 6. Deploy the rules (you run this)
+## 6. Deploy the Firestore rules (you run this)
+This replaces the Firestore rules already in the project you pick. Use your own new project, not one that another app is using.
 ```
 cd firebase
 npm install
@@ -51,7 +52,19 @@ npx firebase deploy --only firestore:rules,firestore:indexes
 cd firebase
 npm test
 ```
-Java 8 or newer works because firebase-tools is pinned to 10.9.2 here. Also deploy the Realtime Database rules (database.rules.json) and read FIRMWARE_CHANGE.md.
+Java 8 or newer works because firebase-tools is pinned to 10.9.2 here.
+
+### Realtime Database rules: not yet
+**Do not deploy `database.rules.json` to the project a real purifier uses until every device signs in with its own account.** The rules block anonymous sign-in, and the current firmware signs in anonymously, so the purifier would be cut off from the database at once. There is no npm script for this on purpose.
+
+Do these first, for every device:
+1. Create its account and its `device_accounts/<id>` entry ([FIRMWARE_CHANGE.md](FIRMWARE_CHANGE.md)).
+2. Flash the firmware that signs in with that account, and check that readings still arrive.
+
+Only then:
+```
+npx firebase deploy --only database
+```
 
 ## 8. Run the app with Firebase
 The app needs no `google-services.json`. Firebase is off unless you ask for it. Take the values from **Project settings > Your apps** (API key, App ID, project ID, sender ID) and **Authentication > Sign-in method > Google > Web client ID** (this is `GOOGLE_SERVER_CLIENT_ID`).
