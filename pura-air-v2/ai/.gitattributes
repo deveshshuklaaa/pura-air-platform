@@ -1,0 +1,3 @@
+# LightGBM model files use byte offsets: Windows line endings break them. Never convert.
+models/** -text
+pura_ai/** -text
